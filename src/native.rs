@@ -451,6 +451,10 @@ pub fn attach(
         let settings = core.Settings()?;
         settings.SetIsWebMessageEnabled(false)?;
         settings.SetAreHostObjectsAllowed(false)?;
+        // Suppress Chrome Web Store's misleading "Download canceled" toast after Fastium intercepts the CRX natively.
+        let cws_script = w!(r#"(function(){if(location.hostname!=='chromewebstore.google.com'&&location.hostname!=='chrome.google.com')return;var re=/(Download\s+(canceled|interrupted))/i;var check=function(node){if(!node)return;var el=node.nodeType===1?node:node.parentElement;for(var i=0;el&&i<6&&el!==document.body&&el!==document.documentElement;i++,el=el.parentElement){var t=(el.textContent||'').trim();if(!t||t.length>160||!re.test(t))continue;var cs=getComputedStyle(el);if(cs.position==='fixed'||cs.position==='absolute'||el.getAttribute('role')==='alert'||el.getAttribute('role')==='status'){el.style.setProperty('display','none','important');return;}}};var mo=new MutationObserver(function(muts){for(var i=0;i<muts.length;i++){var m=muts[i];if(m.type==='characterData')check(m.target);else if(m.addedNodes){for(var j=0;j<m.addedNodes.length;j++)check(m.addedNodes[j]);}}});var start=function(){if(!document.documentElement)return;mo.observe(document.documentElement,{childList:true,subtree:true,characterData:true});};if(document.documentElement)start();else document.addEventListener('DOMContentLoaded',start,{once:true});})();"#);
+        let script_done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = core.AddScriptToExecuteOnDocumentCreated(cws_script, &script_done);
         let environment = core.cast::<ICoreWebView2_2>()?.Environment()?;
         // Require a recent Evergreen Runtime to cover document AND worker requests.
         core.cast::<ICoreWebView2_22>()?.AddWebResourceRequestedFilterWithRequestSourceKinds(
@@ -989,6 +993,7 @@ pub fn add_extension(
     }
     let profile = profile7(view)
         .map_err(|e| format!("Rozszerzenia nie są obsługiwane przez ten runtime WebView2: {e}"))?;
+    let folder_buf = folder.to_path_buf();
     let path_h = windows::core::HSTRING::from(folder.to_string_lossy().as_ref());
     let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, ext| {
         if let Err(err) = result {
@@ -997,14 +1002,27 @@ pub fn add_extension(
                 false,
             ));
         } else {
+            let mut runtime_id = String::new();
             let name = ext
                 .and_then(|e| unsafe {
+                    let mut id_p = PWSTR::null();
+                    if e.Id(&mut id_p).is_ok() {
+                        runtime_id = take_pwstr(id_p);
+                    }
                     let mut p = PWSTR::null();
                     e.Name(&mut p).ok()?;
                     Some(take_pwstr(p))
                 })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Rozszerzenie".into());
+            // Map unpacked store folder to WebView2's path-derived runtime ID so uninstall cleans up properly.
+            if !runtime_id.is_empty() {
+                if let Some(ext_root) = get_extensions_path() {
+                    if folder_buf.parent() == Some(ext_root.as_path()) {
+                        let _ = std::fs::write(folder_buf.join(".fastium_id"), runtime_id.as_bytes());
+                    }
+                }
+            }
             let _ = proxy.send_event(UserEvent::ExtensionActionDone(
                 format!("Dodano rozszerzenie: {name}. Odśwież otwarte karty, aby je zastosować."),
                 true,
@@ -1098,9 +1116,21 @@ pub fn remove_extension(
                                     Ok(()) => {
                                         if extract_extension_id(&removed_id).as_deref() == Some(removed_id.as_str()) {
                                             if let Some(ext_root) = get_extensions_path() {
-                                                let unpacked_dir = ext_root.join(&removed_id);
-                                                if unpacked_dir.parent() == Some(ext_root.as_path()) && unpacked_dir.is_dir() {
-                                                    let _ = std::fs::remove_dir_all(&unpacked_dir);
+                                                let direct = ext_root.join(&removed_id);
+                                                if direct.parent() == Some(ext_root.as_path()) && direct.is_dir() {
+                                                    let _ = std::fs::remove_dir_all(&direct);
+                                                } else if let Ok(entries) = std::fs::read_dir(&ext_root) {
+                                                    for entry in entries.flatten() {
+                                                        let path = entry.path();
+                                                        if !path.is_dir() || path.parent() != Some(ext_root.as_path()) {
+                                                            continue;
+                                                        }
+                                                        if let Ok(saved_id) = std::fs::read_to_string(path.join(".fastium_id")) {
+                                                            if saved_id.trim() == removed_id {
+                                                                let _ = std::fs::remove_dir_all(&path);
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
