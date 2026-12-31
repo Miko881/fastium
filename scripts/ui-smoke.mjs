@@ -95,6 +95,8 @@ try {
   assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'pause', id: 7 });
   await evaluate('document.querySelector(".tab-select").click()');
   assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'switch', id: 1 });
+  await evaluate('document.querySelector(".tab").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, screenX: 120, screenY: 40 }))');
+  assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'tab_context_menu', id: 1, x: 120, y: 40 });
   // Extensions panel, XSS escaping and IPC actions.
   model.downloadsOpen = false;
   model.extensionsOpen = true;

@@ -1,5 +1,5 @@
 use std::{cell::{Cell, RefCell}, error::Error, os::windows::process::CommandExt, path::PathBuf, rc::Rc, time::{Duration, Instant}};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget}, window::{Window, WindowBuilder}};
 use tao::platform::run_return::EventLoopExtRunReturn;
@@ -59,9 +59,53 @@ pub enum UserEvent {
     ExtensionReadyToInstall(PathBuf),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedTab {
+    url: String,
+    #[serde(default)]
+    title: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedSession {
+    tabs: Vec<SavedTab>,
+    #[serde(default)]
+    active: usize,
+}
+
+const MAX_SAVED_TABS: usize = 50;
+const MAX_CLOSED_TABS: usize = 20;
+
+fn load_session(path: &std::path::Path) -> Option<SavedSession> {
+    let data = std::fs::read_to_string(path).ok()?;
+    let parsed: SavedSession = serde_json::from_str(&data).ok()?;
+    let mut tabs = Vec::new();
+    for t in parsed.tabs.into_iter().take(MAX_SAVED_TABS) {
+        let url = if t.url == policy::HOME {
+            policy::HOME.to_string()
+        } else if let Some(valid) = policy::web_url(&t.url) {
+            valid
+        } else {
+            continue;
+        };
+        let title = if t.title.trim().is_empty() {
+            if url == policy::HOME { "Nowa karta".into() } else { url.clone() }
+        } else {
+            t.title.chars().take(256).collect()
+        };
+        tabs.push(SavedTab { url, title });
+    }
+    if tabs.is_empty() {
+        return None;
+    }
+    let active = parsed.active.min(tabs.len() - 1);
+    Some(SavedSession { tabs, active })
+}
+
 struct Tab {
     id: u64,
     view: Option<WebView>,
+    pending_url: Option<String>,
     title: String,
     url: String,
     favicon: String,
@@ -73,6 +117,12 @@ struct Tab {
     suspending: bool,
     keep_awake: bool,
     opener: Option<u64>,
+}
+
+impl Tab {
+    fn is_home(&self) -> bool {
+        self.view.is_none() && self.pending_url.is_none()
+    }
 }
 
 struct TabSummary {
@@ -217,7 +267,7 @@ impl WindowState {
             if t.id != pt.id
                 || t.title != pt.title
                 || t.url != pt.url
-                || t.view.is_none() != pt.home
+                || t.is_home() != pt.home
                 || t.back != pt.back
                 || t.forward != pt.forward
                 || t.loading != pt.loading
@@ -264,7 +314,7 @@ impl WindowState {
         }
 
         let tabs: Vec<_> = self.tabs.iter().map(|t| json!({
-            "id": t.id, "title": t.title, "url": t.url, "home": t.view.is_none(),
+            "id": t.id, "title": t.title, "url": t.url, "home": t.is_home(),
             "back": t.back, "forward": t.forward, "loading": t.loading,
             "sleeping": t.suspended, "awake": t.keep_awake,
             "favicon": t.favicon,
@@ -291,7 +341,7 @@ impl WindowState {
                 id: t.id,
                 title: t.title.clone(),
                 url: t.url.clone(),
-                home: t.view.is_none(),
+                home: t.is_home(),
                 back: t.back,
                 forward: t.forward,
                 loading: t.loading,
@@ -339,6 +389,9 @@ struct Browser {
     update: Option<UpdateInfo>,
     next_tick: Instant,
     browser_args: &'static str,
+    session_path: PathBuf,
+    last_saved_session: String,
+    closed_tabs: Vec<SavedTab>,
 }
 
 impl Browser {
@@ -357,6 +410,9 @@ impl Browser {
         let chrome_context = WebContext::new(Some(base.join("Interface")));
         let context = WebContext::new(Some(base.join("Profile")));
 
+        let session_path = base.join("session.json");
+        let restored = load_session(&session_path);
+
         let mut browser = Self {
             windows: Vec::new(),
             context,
@@ -374,25 +430,59 @@ impl Browser {
             update: None,
             next_tick: Instant::now() + Duration::from_secs(2),
             browser_args,
+            session_path,
+            last_saved_session: String::new(),
+            closed_tabs: Vec::new(),
         };
 
-        let initial_tab_id = browser.next_tab;
-        browser.next_tab += 1;
-        let initial_tab = Tab {
-            id: initial_tab_id,
-            view: None,
-            title: "Nowa karta".into(),
-            url: policy::HOME.into(),
-            favicon: String::new(),
-            back: false,
-            forward: false,
-            loading: false,
-            hidden_since: None,
-            suspended: false,
-            suspending: false,
-            keep_awake: false,
-            opener: None,
-        };
+        let mut initial_tabs = Vec::new();
+        let mut initial_active = 0u64;
+        if let Some(session) = restored {
+            for (idx, saved) in session.tabs.into_iter().enumerate() {
+                let id = browser.next_tab;
+                browser.next_tab += 1;
+                if idx == session.active {
+                    initial_active = id;
+                }
+                let is_home = saved.url == policy::HOME;
+                initial_tabs.push(Tab {
+                    id,
+                    view: None,
+                    pending_url: if is_home { None } else { Some(saved.url.clone()) },
+                    title: saved.title,
+                    url: saved.url,
+                    favicon: String::new(),
+                    back: false,
+                    forward: false,
+                    loading: false,
+                    hidden_since: None,
+                    suspended: false,
+                    suspending: false,
+                    keep_awake: false,
+                    opener: None,
+                });
+            }
+        } else {
+            let id = browser.next_tab;
+            browser.next_tab += 1;
+            initial_active = id;
+            initial_tabs.push(Tab {
+                id,
+                view: None,
+                pending_url: None,
+                title: "Nowa karta".into(),
+                url: policy::HOME.into(),
+                favicon: String::new(),
+                back: false,
+                forward: false,
+                loading: false,
+                hidden_since: None,
+                suspended: false,
+                suspending: false,
+                keep_awake: false,
+                opener: None,
+            });
+        }
 
         let mut builder = WindowBuilder::new()
             .with_title("Fastium")
@@ -439,15 +529,15 @@ impl Browser {
             id: win_id,
             window,
             chrome,
-            tabs: vec![initial_tab],
-            active: initial_tab_id,
+            tabs: initial_tabs,
+            active: initial_active,
             downloads_open: false,
             extensions_open: false,
             ready: false,
             last_snapshot: String::new(),
             last_summary: None,
         };
-        win_state.activate(initial_tab_id)?;
+        win_state.activate(initial_active)?;
         let size = win_state.window.inner_size();
         win_state.window.set_inner_size(tao::dpi::PhysicalSize::new(size.width + 1, size.height));
         win_state.window.set_inner_size(size);
@@ -461,7 +551,14 @@ impl Browser {
             .find(|arg| !arg.starts_with("--"))
             .unwrap_or_else(|| policy::HOME.to_string());
         if initial_url != policy::HOME {
-            browser.navigate(0, &initial_url)?;
+            if browser.windows[0].tabs.len() == 1 && browser.windows[0].tabs[0].is_home() {
+                browser.navigate(0, &initial_url)?;
+            } else {
+                browser.new_tab(0, &initial_url)?;
+            }
+        } else {
+            // Only load the active restored tab immediately; inactive tabs stay lazy until clicked.
+            browser.activate_tab(0, initial_active)?;
         }
 
         Ok(browser)
@@ -613,19 +710,110 @@ impl Browser {
         Ok(win_state)
     }
 
-    fn new_tab(&mut self, win_idx: usize, url: &str) -> Result<()> {
+    fn build_session_snapshot(&self) -> Option<SavedSession> {
+        if self.windows.is_empty() {
+            return None;
+        }
+        let mut tabs = Vec::new();
+        let mut active = 0usize;
+        let active_win = self.windows.len() - 1;
+        for (wi, win) in self.windows.iter().enumerate() {
+            for tab in &win.tabs {
+                if tabs.len() >= MAX_SAVED_TABS {
+                    break;
+                }
+                let url = if tab.url == policy::HOME {
+                    policy::HOME.to_string()
+                } else if let Some(valid) = policy::web_url(&tab.url) {
+                    valid
+                } else {
+                    continue;
+                };
+                if wi == active_win && tab.id == win.active {
+                    active = tabs.len();
+                }
+                let title = if tab.title.trim().is_empty() || tab.title == "Ładowanie…" {
+                    if url == policy::HOME { "Nowa karta".into() } else { url.clone() }
+                } else {
+                    tab.title.chars().take(256).collect()
+                };
+                tabs.push(SavedTab { url, title });
+            }
+        }
+        if tabs.is_empty() {
+            return None;
+        }
+        Some(SavedSession { tabs, active })
+    }
+
+    fn save_session(&mut self) {
+        let Some(session) = self.build_session_snapshot() else { return };
+        let Ok(json) = serde_json::to_string(&session) else { return };
+        if json == self.last_saved_session {
+            return;
+        }
+        let tmp_path = self.session_path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, json.as_bytes()).is_ok() {
+            if std::fs::rename(&tmp_path, &self.session_path).is_err() {
+                let _ = std::fs::write(&self.session_path, json.as_bytes());
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            self.last_saved_session = json;
+        }
+    }
+
+    fn activate_tab(&mut self, win_idx: usize, id: u64) -> Result<()> {
+        if win_idx >= self.windows.len() {
+            return Ok(());
+        }
+        self.windows[win_idx].activate(id)?;
+        let pending = self.windows[win_idx]
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .and_then(|t| t.pending_url.take());
+        if let Some(url) = pending {
+            if let Err(err) = self.navigate(win_idx, &url) {
+                self.notice = err.to_string();
+            }
+        }
+        Ok(())
+    }
+
+    fn new_tab_at(&mut self, win_idx: usize, insert_at: usize, url: &str) -> Result<u64> {
         let id = self.next_tab;
         self.next_tab += 1;
-        self.windows[win_idx].tabs.push(Tab {
-            id, view: None, title: "Nowa karta".into(), url: policy::HOME.into(),
-            favicon: String::new(),
-            back: false, forward: false, loading: false, hidden_since: None, suspended: false,
-            suspending: false, keep_awake: false, opener: None,
-        });
+        let idx = insert_at.min(self.windows[win_idx].tabs.len());
+        self.windows[win_idx].tabs.insert(
+            idx,
+            Tab {
+                id,
+                view: None,
+                pending_url: None,
+                title: "Nowa karta".into(),
+                url: policy::HOME.into(),
+                favicon: String::new(),
+                back: false,
+                forward: false,
+                loading: false,
+                hidden_since: None,
+                suspended: false,
+                suspending: false,
+                keep_awake: false,
+                opener: None,
+            },
+        );
         self.windows[win_idx].activate(id)?;
         if url != policy::HOME {
             self.navigate(win_idx, url)?;
         }
+        self.windows[win_idx].clear_cache();
+        Ok(id)
+    }
+
+    fn new_tab(&mut self, win_idx: usize, url: &str) -> Result<()> {
+        let len = self.windows[win_idx].tabs.len();
+        self.new_tab_at(win_idx, len, url)?;
         Ok(())
     }
 
@@ -633,6 +821,7 @@ impl Browser {
         let url = policy::resolve(input)?;
         let active_id = self.windows[win_idx].active;
         let i = self.windows[win_idx].tabs.iter().position(|t| t.id == active_id).ok_or("Brak aktywnej karty")?;
+        self.windows[win_idx].tabs[i].pending_url = None;
         if url == policy::HOME {
             if self.has_download(active_id) {
                 return Err("Zakończ lub anuluj pobieranie tej karty przed przejściem na stronę startową.".into());
@@ -675,14 +864,30 @@ impl Browser {
         self.downloads.borrow().iter().any(|d| d.tab == tab && d.operation.is_some())
     }
 
+    fn record_closed_tab(&mut self, tab: &Tab) {
+        if let Some(url) = policy::web_url(&tab.url) {
+            let title = if tab.title.trim().is_empty() || tab.title == "Ładowanie…" {
+                url.clone()
+            } else {
+                tab.title.chars().take(256).collect()
+            };
+            self.closed_tabs.push(SavedTab { url, title });
+            if self.closed_tabs.len() > MAX_CLOSED_TABS {
+                let overflow = self.closed_tabs.len() - MAX_CLOSED_TABS;
+                self.closed_tabs.drain(0..overflow);
+            }
+        }
+    }
+
     fn close_tab(&mut self, win_idx: usize, id: u64) -> Result<()> {
         if self.has_download(id) {
             return Err("Ta karta pobiera plik. Zakończ lub anuluj pobieranie przed jej zamknięciem.".into());
         }
         if win_idx >= self.windows.len() { return Ok(()); }
         let Some(i) = self.windows[win_idx].tabs.iter().position(|t| t.id == id) else { return Ok(()) };
-        let opener = self.windows[win_idx].tabs[i].opener;
-        self.windows[win_idx].tabs.remove(i);
+        let removed = self.windows[win_idx].tabs.remove(i);
+        let opener = removed.opener;
+        self.record_closed_tab(&removed);
         self.windows[win_idx].clear_cache();
         if self.windows[win_idx].tabs.is_empty() {
             if self.windows.len() > 1 {
@@ -694,12 +899,45 @@ impl Browser {
             let next_id = opener
                 .filter(|oid| self.windows[win_idx].tabs.iter().any(|t| t.id == *oid))
                 .unwrap_or_else(|| self.windows[win_idx].tabs[i.min(self.windows[win_idx].tabs.len() - 1)].id);
-            self.windows[win_idx].activate(next_id)?;
+            self.activate_tab(win_idx, next_id)?;
+        }
+        Ok(())
+    }
+
+    fn close_tabs_matching(&mut self, win_idx: usize, ids_to_close: Vec<u64>, keep_id: u64) -> Result<()> {
+        if win_idx >= self.windows.len() {
+            return Ok(());
+        }
+        let mut closed = 0usize;
+        let mut skipped = 0usize;
+        for id in ids_to_close {
+            if id == keep_id {
+                continue;
+            }
+            if self.has_download(id) {
+                skipped += 1;
+                continue;
+            }
+            if let Some(pos) = self.windows[win_idx].tabs.iter().position(|t| t.id == id) {
+                let removed = self.windows[win_idx].tabs.remove(pos);
+                self.record_closed_tab(&removed);
+                closed += 1;
+            }
+        }
+        if self.windows[win_idx].tabs.iter().any(|t| t.id == keep_id) {
+            self.activate_tab(win_idx, keep_id)?;
+        }
+        self.windows[win_idx].clear_cache();
+        if skipped > 0 {
+            self.notice = format!("Zamknięto karty: {closed} (pominięto z pobieraniem: {skipped}).");
+        } else if closed > 0 {
+            self.notice = format!("Zamknięto karty: {closed}.");
         }
         Ok(())
     }
 
     fn close_window(&mut self, window_id: tao::window::WindowId) {
+        self.save_session();
         if let Some(pos) = self.windows.iter().position(|w| w.id == window_id) {
             self.windows.remove(pos);
         }
@@ -750,11 +988,110 @@ impl Browser {
             }
             "navigate" => self.navigate(win_idx, &cmd.text)?,
             "home" => self.navigate(win_idx, policy::HOME)?,
-            "switch" => self.windows[target_win_idx].activate(cmd.id)?,
+            "switch" => self.activate_tab(target_win_idx, cmd.id)?,
             "close" => self.close_tab(target_win_idx, cmd.id)?,
             "close_active" => {
                 let active = self.windows[win_idx].active;
                 self.close_tab(win_idx, active)?;
+            }
+            "tab_context_menu" => {
+                let Some(pos) = self.windows[target_win_idx].tabs.iter().position(|t| t.id == cmd.id) else {
+                    return Ok(());
+                };
+                let tab_url = self.windows[target_win_idx].tabs[pos].url.clone();
+                let total = self.windows[target_win_idx].tabs.len();
+                let has_duplicates = {
+                    let mut seen = std::collections::HashSet::new();
+                    self.windows[target_win_idx].tabs.iter().any(|t| t.url != policy::HOME && !seen.insert(t.url.as_str()))
+                };
+                let opts = native::TabMenuOptions {
+                    has_others: total > 1,
+                    has_right: pos + 1 < total,
+                    has_duplicates,
+                    can_reload: !self.windows[target_win_idx].tabs[pos].is_home() && tab_url != policy::HOME,
+                    keep_awake: self.windows[target_win_idx].tabs[pos].keep_awake,
+                    can_reopen: !self.closed_tabs.is_empty(),
+                };
+                if let Some(action) = native::show_tab_context_menu(&self.windows[target_win_idx].window, opts) {
+                    let next_cmd = Command { action: action.into(), id: cmd.id, text: String::new(), x: 0, y: 0 };
+                    self.command(Some(self.windows[target_win_idx].id), next_cmd, target)?;
+                }
+            }
+            "new_tab_right" => {
+                let insert_at = self.windows[target_win_idx]
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == cmd.id)
+                    .map(|p| p + 1)
+                    .unwrap_or(self.windows[target_win_idx].tabs.len());
+                self.new_tab_at(target_win_idx, insert_at, policy::HOME)?;
+                self.windows[target_win_idx].focus_address()?;
+            }
+            "duplicate_tab" => {
+                if let Some(pos) = self.windows[target_win_idx].tabs.iter().position(|t| t.id == cmd.id) {
+                    let url = self.windows[target_win_idx].tabs[pos].url.clone();
+                    self.new_tab_at(target_win_idx, pos + 1, &url)?;
+                    if url == policy::HOME {
+                        self.windows[target_win_idx].focus_address()?;
+                    }
+                }
+            }
+            "reload_tab" => {
+                if let Some(tab) = self.windows[target_win_idx].tabs.iter().find(|t| t.id == cmd.id) {
+                    if let Some(view) = &tab.view {
+                        let core = native::core(view)?;
+                        unsafe { core.Reload()?; }
+                    } else if tab.pending_url.is_some() {
+                        self.activate_tab(target_win_idx, cmd.id)?;
+                    }
+                }
+            }
+            "toggle_awake_tab" => {
+                if let Some(tab) = self.windows[target_win_idx].tabs.iter_mut().find(|t| t.id == cmd.id) {
+                    tab.keep_awake = !tab.keep_awake;
+                }
+            }
+            "close_other_tabs" => {
+                let ids: Vec<u64> = self.windows[target_win_idx]
+                    .tabs
+                    .iter()
+                    .filter(|t| t.id != cmd.id)
+                    .map(|t| t.id)
+                    .collect();
+                self.close_tabs_matching(target_win_idx, ids, cmd.id)?;
+            }
+            "close_tabs_right" => {
+                if let Some(pos) = self.windows[target_win_idx].tabs.iter().position(|t| t.id == cmd.id) {
+                    let ids: Vec<u64> = self.windows[target_win_idx].tabs[pos + 1..]
+                        .iter()
+                        .map(|t| t.id)
+                        .collect();
+                    self.close_tabs_matching(target_win_idx, ids, cmd.id)?;
+                }
+            }
+            "close_duplicate_tabs" => {
+                let mut seen = std::collections::HashSet::new();
+                if let Some(tab) = self.windows[target_win_idx].tabs.iter().find(|t| t.id == cmd.id) {
+                    if tab.url != policy::HOME {
+                        seen.insert(tab.url.clone());
+                    }
+                }
+                let mut ids = Vec::new();
+                for tab in &self.windows[target_win_idx].tabs {
+                    if tab.id == cmd.id || tab.url == policy::HOME {
+                        continue;
+                    }
+                    if !seen.insert(tab.url.clone()) {
+                        ids.push(tab.id);
+                    }
+                }
+                self.close_tabs_matching(target_win_idx, ids, cmd.id)?;
+            }
+            "reopen_closed_tab" => {
+                if let Some(saved) = self.closed_tabs.pop() {
+                    let len = self.windows[win_idx].tabs.len();
+                    let _ = self.new_tab_at(win_idx, len, &saved.url);
+                }
             }
             "focus" => self.windows[win_idx].focus_address()?,
             "downloads" => {
@@ -839,7 +1176,7 @@ impl Browser {
                     let len = self.windows[win_idx].tabs.len();
                     let next = if cmd.action == "next_tab" { (i + 1) % len } else { (i + len - 1) % len };
                     let next_id = self.windows[win_idx].tabs[next].id;
-                    self.windows[win_idx].activate(next_id)?;
+                    self.activate_tab(win_idx, next_id)?;
                 }
             }
             "back" | "forward" | "reload" | "stop" => {
@@ -915,6 +1252,7 @@ impl Browser {
                 self.windows[win_idx].window.set_maximized(!is_max);
             }
             "window_close" => {
+                self.save_session();
                 if self.windows.len() > 1 {
                     self.windows.remove(win_idx);
                 } else {
@@ -1069,6 +1407,7 @@ impl Browser {
                                     Tab {
                                         id,
                                         view: Some(view),
+                                        pending_url: None,
                                         title: "Ładowanie…".into(),
                                         url: pending.url,
                                         favicon: String::new(),
@@ -1228,6 +1567,7 @@ impl Browser {
                 }
             }
         }
+        self.save_session();
         Ok(())
     }
 
@@ -1241,6 +1581,7 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        self.save_session();
         for pending in self.pending_new_windows.borrow_mut().drain(..) {
             unsafe {
                 let _ = pending.args.SetHandled(true);
@@ -1272,6 +1613,7 @@ pub fn run() -> Result<()> {
         *control_flow = ControlFlow::WaitUntil(browser.next_tick);
         let result = match event {
             Event::UserEvent(UserEvent::Close) => {
+                browser.save_session();
                 *control_flow = ControlFlow::Exit;
                 Ok(())
             }
@@ -1367,4 +1709,33 @@ fn check_github_update(proxy: EventLoopProxy<UserEvent>) {
             std::thread::sleep(Duration::from_secs(3600));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_only_safe_urls_and_clamps_active_index() {
+        let dir = std::env::temp_dir().join("fastium_session_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("session.json");
+        let payload = json!({
+            "tabs": [
+                { "url": "https://example.org/", "title": "Example" },
+                { "url": "javascript:alert(1)", "title": "Evil" },
+                { "url": "file:///C:/secret.txt", "title": "Local" },
+                { "url": "fastium://newtab", "title": "" }
+            ],
+            "active": 99
+        });
+        std::fs::write(&path, payload.to_string()).unwrap();
+        let session = load_session(&path).expect("should parse");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(session.tabs.len(), 2);
+        assert_eq!(session.tabs[0].url, "https://example.org/");
+        assert_eq!(session.tabs[1].url, policy::HOME);
+        assert_eq!(session.tabs[1].title, "Nowa karta");
+        assert_eq!(session.active, 1);
+    }
 }

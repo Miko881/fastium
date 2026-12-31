@@ -1165,6 +1165,10 @@
           close.textContent = '×';
           close.setAttribute('aria-label', 'Zamknij kartę');
           close.onclick = () => send('close', { id: tab.id });
+          node.oncontextmenu = e => {
+            e.preventDefault();
+            send('tab_context_menu', { id: tab.id, x: Math.round(e.screenX), y: Math.round(e.screenY) });
+          };
           node.append(select, close);
           tabsContainer.append(node);
           tabNodes.set(tab.id, node);

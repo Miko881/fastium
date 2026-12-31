@@ -236,6 +236,90 @@ pub fn open_downloads_folder() {
         .spawn();
 }
 
+pub struct TabMenuOptions {
+    pub has_others: bool,
+    pub has_right: bool,
+    pub has_duplicates: bool,
+    pub can_reload: bool,
+    pub keep_awake: bool,
+    pub can_reopen: bool,
+}
+
+/// Native Win32 context menu rendered above all child WebView2 HWNDs (zero airspace clipping).
+pub fn show_tab_context_menu(window: &tao::window::Window, opts: TabMenuOptions) -> Option<&'static str> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::{
+        Foundation::{HWND, LPARAM, POINT, WPARAM},
+        UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
+            SetForegroundWindow, TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+            TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL,
+        },
+    };
+    const ID_NEW_RIGHT: usize = 1;
+    const ID_DUPLICATE: usize = 2;
+    const ID_RELOAD: usize = 3;
+    const ID_AWAKE: usize = 4;
+    const ID_CLOSE: usize = 5;
+    const ID_CLOSE_OTHERS: usize = 6;
+    const ID_CLOSE_RIGHT: usize = 7;
+    const ID_CLOSE_DUPLICATES: usize = 8;
+    const ID_REOPEN: usize = 9;
+
+    let hwnd = HWND(window.hwnd() as _);
+    // SAFETY: called on the UI STA thread; menu handle is always destroyed before returning.
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let gray = |enabled: bool| if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let awake_label = if opts.keep_awake {
+            w!("Zezwól na usypianie")
+        } else {
+            w!("Nie usypiaj")
+        };
+
+        let _ = AppendMenuW(menu, MF_STRING, ID_NEW_RIGHT, w!("Nowa karta po prawej"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_DUPLICATE, w!("Duplikuj kartę"));
+        let _ = AppendMenuW(menu, gray(opts.can_reload), ID_RELOAD, w!("Odśwież\tCtrl+R"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_AWAKE, awake_label);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, ID_CLOSE, w!("Zamknij\tCtrl+W"));
+        let _ = AppendMenuW(menu, gray(opts.has_others), ID_CLOSE_OTHERS, w!("Zamknij inne karty"));
+        let _ = AppendMenuW(menu, gray(opts.has_right), ID_CLOSE_RIGHT, w!("Zamknij karty po prawej"));
+        let _ = AppendMenuW(menu, gray(opts.has_duplicates), ID_CLOSE_DUPLICATES, w!("Zamknij zduplikowane karty"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, gray(opts.can_reopen), ID_REOPEN, w!("Przywróć zamkniętą kartę\tCtrl+Shift+T"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Per Win32 docs, ensure foreground before TrackPopupMenu so clicking outside dismisses cleanly.
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+
+        match cmd.0 as usize {
+            ID_NEW_RIGHT => Some("new_tab_right"),
+            ID_DUPLICATE => Some("duplicate_tab"),
+            ID_RELOAD => Some("reload_tab"),
+            ID_AWAKE => Some("toggle_awake_tab"),
+            ID_CLOSE => Some("close"),
+            ID_CLOSE_OTHERS => Some("close_other_tabs"),
+            ID_CLOSE_RIGHT => Some("close_tabs_right"),
+            ID_CLOSE_DUPLICATES => Some("close_duplicate_tabs"),
+            ID_REOPEN => Some("reopen_closed_tab"),
+            _ => None,
+        }
+    }
+}
+
 pub fn setup_window(window: &tao::window::Window) {
     use windows::Win32::{
         Foundation::{BOOL, COLORREF, HWND},
@@ -330,6 +414,7 @@ pub fn shortcuts(view: &WebView, proxy: EventLoopProxy<UserEvent>) -> windows::c
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let action = match (ctrl, key) {
                 (true, 0x4C) => "focus",
+                (true, 0x54) if shift => "reopen_closed_tab",
                 (true, 0x54) => "new",
                 (true, 0x57) => "close_active",
                 (true, 0x4A) => "downloads",
