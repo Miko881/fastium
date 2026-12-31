@@ -543,11 +543,53 @@
       line-height: 1
     }
 
-    #download-list,
-    #extension-list {
+    #download-list {
       overflow-y: auto;
       height: 160px;
       scrollbar-width: thin
+    }
+
+    #extension-list {
+      overflow-y: auto;
+      height: 120px;
+      scrollbar-width: thin
+    }
+
+    .ext-store-form {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px
+    }
+
+    .ext-store-form input {
+      flex: 1;
+      min-width: 120px;
+      height: 30px;
+      background: #0e1219;
+      border: 1px solid #303945;
+      border-radius: 6px;
+      padding: 0 10px;
+      font-size: 12px
+    }
+
+    .ext-store-form input:focus {
+      border-color: var(--accent)
+    }
+
+    .ext-store-form button {
+      height: 30px;
+      padding: 0 12px;
+      font-size: 11px;
+      border-radius: 6px;
+      background: var(--accent);
+      color: #14251e;
+      font-weight: 600;
+      white-space: nowrap
+    }
+
+    .ext-store-form button:hover {
+      background: #bef3d8
     }
 
     .ext-item {
@@ -940,15 +982,21 @@
     <div class="panel-heading">
       <div class="panel-title-group">
         <h2>Rozszerzenia</h2>
-        <span class="panel-sub">Rozpakowane rozszerzenia Chrome/Edge (folder z manifest.json).</span>
+        <span class="panel-sub">Obsługa Chrome Web Store (.crx) oraz rozpakowanych folderów (manifest.json).</span>
       </div>
       <div class="panel-header-actions">
-        <button id="extensions-add" class="btn-primary" title="Wybierz folder rozszerzenia">Dodaj folder...</button>
+        <button id="extensions-add" title="Wybierz lokalny folder rozszerzenia">Dodaj folder...</button>
         <button id="extensions-open-folder" title="Otwórz folder rozszerzeń Fastium">Folder rozszerzeń</button>
         <button id="extensions-refresh" title="Odśwież listę rozszerzeń">Odśwież</button>
         <button id="extensions-close" aria-label="Zamknij panel rozszerzeń">×</button>
       </div>
     </div>
+    <form class="ext-store-form" id="extension-store-form">
+      <input id="extension-store-input" autocomplete="off" spellcheck="false"
+        placeholder="Wklej link z Chrome Web Store lub 32-znakowe ID rozszerzenia (np. RoValra)…"
+        aria-label="Link lub ID rozszerzenia z Chrome Web Store">
+      <button type="submit" id="extension-store-submit">Zainstaluj</button>
+    </form>
     <div id="extension-list"></div>
   </section>
   <aside id="update-toast" aria-label="Powiadomienie o aktualizacji" hidden>
@@ -978,6 +1026,15 @@
     $('extensions-add').onclick = () => send('extension_add');
     $('extensions-open-folder').onclick = () => send('extension_open_folder');
     $('extensions-refresh').onclick = () => send('extensions_refresh');
+    $('extension-store-form').onsubmit = e => {
+      e.preventDefault();
+      const input = $('extension-store-input');
+      const val = input.value.trim();
+      if (val) {
+        send('extension_install_store', { text: val });
+        input.value = '';
+      }
+    };
     $('downloads-open-folder').onclick = () => send('open_downloads_folder');
     $('downloads-clear').onclick = () => send('clear_completed');
     $('update-confirm').onclick = () => send('update_now');
@@ -1310,7 +1367,7 @@
           empty = document.createElement('div');
           empty.id = 'extension-empty';
           empty.className = 'empty';
-          empty.textContent = 'Brak zainstalowanych rozszerzeń. Kliknij „Dodaj folder...”, aby załadować rozpakowane rozszerzenie z plikiem manifest.json.';
+          empty.textContent = 'Brak własnych rozszerzeń. Kliknij „Dodaj do Chrome” w sklepie Chrome Web Store, wklej link powyżej lub użyj „Dodaj folder...”.';
           $('extension-list').append(empty);
         }
       } else if (empty) {

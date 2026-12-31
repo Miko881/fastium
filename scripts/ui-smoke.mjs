@@ -109,6 +109,9 @@ try {
   assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'extension_remove', text: 'ext_test_1' });
   await evaluate('document.getElementById("extensions-add").click()');
   assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'extension_add' });
+  await evaluate('document.getElementById("extension-store-input").value="https://chromewebstore.google.com/detail/rovalra-roblox-improved/njcickgebhnpgmoodjdgohkclfplejli";document.getElementById("extension-store-form").requestSubmit()');
+  assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'extension_install_store', text: 'https://chromewebstore.google.com/detail/rovalra-roblox-improved/njcickgebhnpgmoodjdgohkclfplejli' });
+  assert.equal(await evaluate('document.getElementById("extension-store-input").value'), '');
   const shotExt = await call('Page.captureScreenshot', { format: 'png' });
   writeFileSync(resolve(out, 'extensions.png'), Buffer.from(shotExt.data, 'base64'));
   console.log('PASS: dashboard, Brave-style + tab button, IPC, search encoding, XSS escaping, downloads, extensions panel, editable omnibox, tab selection.');

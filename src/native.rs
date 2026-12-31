@@ -439,12 +439,6 @@ pub fn attach(
         let dl_proxy = proxy.clone();
         let download = DownloadStartingEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
-            let mut list = downloads.borrow_mut();
-            // Bounded history, but never evict a live operation.
-            while list.len() >= 100 {
-                if let Some(i) = list.iter().position(|d| d.operation.is_none()) { list.remove(i); }
-                else { args.SetCancel(true)?; return Ok(()); }
-            }
             let operation = args.DownloadOperation()?;
             let mut initial_path = String::new();
             let mut path_pwstr = PWSTR::null();
@@ -453,6 +447,28 @@ pub fn attach(
             }
             if initial_path.is_empty() && operation.ResultFilePath(&mut path_pwstr).is_ok() {
                 initial_path = take_pwstr(path_pwstr);
+            }
+            let mut uri_pwstr = PWSTR::null();
+            let uri = if operation.Uri(&mut uri_pwstr).is_ok() {
+                take_pwstr(uri_pwstr)
+            } else {
+                String::new()
+            };
+            // Intercept .crx extension downloads from Chrome Web Store instead of failing with WebView2 error 12.
+            if is_crx_download(&uri, &initial_path) {
+                args.SetCancel(true)?;
+                args.SetHandled(true)?;
+                let ext_id = extract_extension_id(&uri)
+                    .or_else(|| extract_extension_id(&initial_path))
+                    .unwrap_or_default();
+                let _ = dl_proxy.send_event(UserEvent::InstallCrx { uri, ext_id });
+                return Ok(());
+            }
+            let mut list = downloads.borrow_mut();
+            // Bounded history, but never evict a live operation.
+            while list.len() >= 100 {
+                if let Some(i) = list.iter().position(|d| d.operation.is_none()) { list.remove(i); }
+                else { args.SetCancel(true)?; return Ok(()); }
             }
             let id = next_download.get();
             next_download.set(id + 1);
@@ -563,6 +579,221 @@ pub struct ExtensionInfo {
     pub enabled: bool,
 }
 
+/// Built-in Microsoft Edge WebView2 component extensions that cannot be removed and shouldn't clutter the UI.
+fn is_builtin_extension(id: &str) -> bool {
+    matches!(
+        id,
+        "dgiklkfkllikcanfonkcabmbdfmgleag" // Microsoft Clipboard Extension
+            | "mhjfbmdgcfjbbpaeojofohoefgiehjai" // Microsoft Edge PDF Viewer
+            | "jmjflgjpcpepeafmmgdpfkogkghcpiha" // Edge Relevant Text Changes
+            | "kfimphpokifbjgmjflanmfeppcjimgah" // Edge internal component
+    )
+}
+
+pub fn is_crx_download(uri: &str, file_path: &str) -> bool {
+    let uri_no_query = uri.split(['?', '#']).next().unwrap_or(uri).to_ascii_lowercase();
+    let path_lower = file_path.to_ascii_lowercase();
+    let uri_lower = uri.to_ascii_lowercase();
+    path_lower.ends_with(".crx")
+        || uri_no_query.ends_with(".crx")
+        || uri_lower.contains("clients2.google.com/service/update2/crx")
+        || uri_lower.contains("clients2.googleusercontent.com/crx/")
+}
+
+/// Extracts a 32-character Chromium extension ID (`a`..=`p`) from a Chrome Web Store URL, CRX URL/filename, or bare ID.
+pub fn extract_extension_id(input: &str) -> Option<String> {
+    let is_ext_id_char = |b: u8| (b'a'..=b'p').contains(&b);
+    let lower = input.trim().to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    if bytes.len() == 32 && bytes.iter().all(|&b| is_ext_id_char(b)) {
+        return Some(lower);
+    }
+    // Split on common URL/path/query/filename delimiters and pick the last valid 32-char ID segment.
+    let mut best = None;
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let tb = token.as_bytes();
+        if tb.len() == 32 && tb.iter().all(|&b| is_ext_id_char(b)) {
+            best = Some(token.to_string());
+        }
+    }
+    best
+}
+
+pub fn chrome_webstore_crx_url(ext_id: &str) -> String {
+    format!(
+        "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=131.0&acceptformat=crx2,crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
+    )
+}
+
+/// Strips the CRX2 or CRX3 header to expose the underlying ZIP archive payload.
+pub fn strip_crx_to_zip(data: &[u8]) -> std::result::Result<&[u8], String> {
+    if data.len() < 4 {
+        return Err("Pobrany plik rozszerzenia jest pusty lub uszkodzony.".into());
+    }
+    if &data[..4] == b"PK\x03\x04" {
+        return Ok(data);
+    }
+    if &data[..4] != b"Cr24" || data.len() < 12 {
+        return Err("Niepoprawny format pliku CRX (brak nagłówka Cr24).".into());
+    }
+    let version = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let zip_offset = match version {
+        3 => {
+            let header_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+            12usize.checked_add(header_len)
+        }
+        2 => {
+            if data.len() < 16 {
+                return Err("Uszkodzony nagłówek CRX2.".into());
+            }
+            let pubkey_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+            let sig_len = u32::from_le_bytes([data[12], data[13], data[14], data[15]]) as usize;
+            16usize
+                .checked_add(pubkey_len)
+                .and_then(|v| v.checked_add(sig_len))
+        }
+        _ => return Err(format!("Nieobsługiwana wersja pliku CRX: {version}.")),
+    }
+    .ok_or_else(|| "Uszkodzony rozmiar nagłówka CRX.".to_string())?;
+
+    if zip_offset >= data.len() {
+        return Err("Uszkodzony plik CRX (nagłówek dłuższy niż plik).".into());
+    }
+    let payload = &data[zip_offset..];
+    if payload.len() < 4 || &payload[..4] != b"PK\x03\x04" {
+        return Err("Plik CRX nie zawiera poprawnego archiwum ZIP.".into());
+    }
+    Ok(payload)
+}
+
+pub fn install_crx_background(
+    download_url: String,
+    ext_id: String,
+    proxy: EventLoopProxy<UserEvent>,
+) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let _ = proxy.send_event(UserEvent::ExtensionActionDone(
+        "Pobieranie i rozpakowywanie rozszerzenia…".into(),
+        false,
+    ));
+
+    std::thread::spawn(move || {
+        let result = (|| -> std::result::Result<std::path::PathBuf, String> {
+            let folder_name = if !ext_id.is_empty() {
+                ext_id.clone()
+            } else {
+                format!(
+                    "ext_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                )
+            };
+            let ext_root = get_extensions_path()
+                .ok_or_else(|| "Nie znaleziono folderu LOCALAPPDATA.".to_string())?;
+            let temp_dir = std::env::temp_dir();
+            let crx_path = temp_dir.join(format!("fastium_{folder_name}.crx"));
+            let zip_path = temp_dir.join(format!("fastium_{folder_name}.zip"));
+
+            let mut urls = Vec::new();
+            if !download_url.is_empty() && policy::web_url(&download_url).is_some() {
+                urls.push(download_url.clone());
+            }
+            if !ext_id.is_empty() {
+                let cws_url = chrome_webstore_crx_url(&ext_id);
+                if !urls.iter().any(|u| u == &cws_url) {
+                    urls.push(cws_url);
+                }
+            }
+            if urls.is_empty() {
+                return Err("Brak poprawnego adresu URL lub ID rozszerzenia Chrome Web Store.".into());
+            }
+
+            let mut downloaded = false;
+            for url in urls {
+                let _ = std::fs::remove_file(&crx_path);
+                let status = std::process::Command::new("curl.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-L",
+                        "-sS",
+                        "-f",
+                        "--max-time",
+                        "60",
+                        "-A",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        "-o",
+                        crx_path.to_str().unwrap_or(""),
+                        &url,
+                    ])
+                    .status();
+                if let Ok(st) = status {
+                    if st.success() && crx_path.metadata().map(|m| m.len() > 20).unwrap_or(false) {
+                        downloaded = true;
+                        break;
+                    }
+                }
+            }
+            if !downloaded {
+                return Err("Nie udało się pobrać pliku rozszerzenia (.crx). Sprawdź link lub ID z Chrome Web Store.".into());
+            }
+
+            let bytes = std::fs::read(&crx_path)
+                .map_err(|e| format!("Błąd odczytu pobranego pliku CRX: {e}"))?;
+            let zip_bytes = strip_crx_to_zip(&bytes)?;
+            std::fs::write(&zip_path, zip_bytes)
+                .map_err(|e| format!("Błąd zapisu tymczasowego archiwum ZIP: {e}"))?;
+            let _ = std::fs::remove_file(&crx_path);
+
+            let dest_dir = ext_root.join(&folder_name);
+            if dest_dir.exists() {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+            }
+            std::fs::create_dir_all(&dest_dir)
+                .map_err(|e| format!("Nie udało się utworzyć folderu rozszerzenia: {e}"))?;
+
+            let tar_status = std::process::Command::new("tar.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "-xf",
+                    zip_path.to_str().unwrap_or(""),
+                    "-C",
+                    dest_dir.to_str().unwrap_or(""),
+                ])
+                .status()
+                .map_err(|e| format!("Nie udało się uruchomić tar.exe: {e}"))?;
+            let _ = std::fs::remove_file(&zip_path);
+            if !tar_status.success() {
+                return Err("Nie udało się rozpakować archiwum rozszerzenia.".into());
+            }
+
+            // Remove store signature metadata so WebView2 loads the unpacked folder cleanly.
+            let metadata_dir = dest_dir.join("_metadata");
+            if metadata_dir.exists() {
+                let _ = std::fs::remove_dir_all(&metadata_dir);
+            }
+
+            if !dest_dir.join("manifest.json").is_file() {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+                return Err("Rozpakowane rozszerzenie nie zawiera pliku manifest.json.".into());
+            }
+            Ok(dest_dir)
+        })();
+
+        match result {
+            Ok(dest_dir) => {
+                let _ = proxy.send_event(UserEvent::ExtensionReadyToInstall(dest_dir));
+            }
+            Err(err) => {
+                let _ = proxy.send_event(UserEvent::ExtensionActionDone(err, false));
+            }
+        }
+    });
+}
+
 pub fn get_extensions_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?;
     let dir = base.join("Fastium").join("Extensions");
@@ -643,7 +874,7 @@ pub fn list_extensions(view: &WebView, proxy: EventLoopProxy<UserEvent>) -> wind
                                     String::new()
                                 };
                                 let _ = ext.IsEnabled(&mut enabled);
-                                if !id.is_empty() {
+                                if !id.is_empty() && !is_builtin_extension(&id) {
                                     items.push(ExtensionInfo {
                                         id,
                                         name,
@@ -776,9 +1007,20 @@ pub fn remove_extension(
                         let mut id_pwstr = PWSTR::null();
                         if ext.Id(&mut id_pwstr).is_ok() && take_pwstr(id_pwstr) == ext_id {
                             let done_proxy = proxy.clone();
+                            let removed_id = ext_id.clone();
                             let cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |res| {
                                 let (msg, ok) = match res {
-                                    Ok(()) => ("Usunięto rozszerzenie.".into(), true),
+                                    Ok(()) => {
+                                        if extract_extension_id(&removed_id).as_deref() == Some(removed_id.as_str()) {
+                                            if let Some(ext_root) = get_extensions_path() {
+                                                let unpacked_dir = ext_root.join(&removed_id);
+                                                if unpacked_dir.parent() == Some(ext_root.as_path()) && unpacked_dir.is_dir() {
+                                                    let _ = std::fs::remove_dir_all(&unpacked_dir);
+                                                }
+                                            }
+                                        }
+                                        ("Usunięto rozszerzenie.".into(), true)
+                                    }
                                     Err(err) => (format!("Błąd usuwania rozszerzenia: {err}"), false),
                                 };
                                 let _ = done_proxy.send_event(UserEvent::ExtensionActionDone(msg, ok));
@@ -798,4 +1040,74 @@ pub fn remove_extension(
         Ok(())
     }));
     unsafe { profile.GetBrowserExtensions(&handler) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chrome_webstore_and_crx_extension_ids() {
+        let id = "njcickgebhnpgmoodjdgohkclfplejli";
+        assert_eq!(extract_extension_id(id).as_deref(), Some(id));
+        assert_eq!(
+            extract_extension_id(
+                "https://chromewebstore.google.com/detail/rovalra-roblox-improved/njcickgebhnpgmoodjdgohkclfplejli"
+            )
+            .as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract_extension_id("njcickgebhnpgmoodjdgohkclfplejli_59136.crx").as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract_extension_id("NJCICKGEBHNPGMOODJDGOHKCLFPLEJLI_2_7_8_0.crx").as_deref(),
+            Some(id)
+        );
+        assert_eq!(extract_extension_id("https://example.org/not-an-id"), None);
+    }
+
+    #[test]
+    fn strips_crx3_and_crx2_headers_to_zip() {
+        let zip = b"PK\x03\x04dummyzipdata";
+        // CRX3: magic + version(3) + header_len(4) + header + zip
+        let mut crx3 = Vec::new();
+        crx3.extend_from_slice(b"Cr24");
+        crx3.extend_from_slice(&3u32.to_le_bytes());
+        crx3.extend_from_slice(&4u32.to_le_bytes());
+        crx3.extend_from_slice(b"hdr!");
+        crx3.extend_from_slice(zip);
+        assert_eq!(strip_crx_to_zip(&crx3).unwrap(), zip);
+
+        // CRX2: magic + version(2) + pubkey_len(2) + sig_len(3) + pubkey + sig + zip
+        let mut crx2 = Vec::new();
+        crx2.extend_from_slice(b"Cr24");
+        crx2.extend_from_slice(&2u32.to_le_bytes());
+        crx2.extend_from_slice(&2u32.to_le_bytes());
+        crx2.extend_from_slice(&3u32.to_le_bytes());
+        crx2.extend_from_slice(b"pk");
+        crx2.extend_from_slice(b"sig");
+        crx2.extend_from_slice(zip);
+        assert_eq!(strip_crx_to_zip(&crx2).unwrap(), zip);
+
+        assert!(strip_crx_to_zip(b"Cr24\x03\x00\x00\x00\xff\xff\x00\x00").is_err());
+        assert!(strip_crx_to_zip(b"bad!").is_err());
+    }
+
+    #[test]
+    fn detects_crx_downloads_and_builtin_ids() {
+        assert!(is_crx_download(
+            "https://clients2.google.com/service/update2/crx?x=id%3Dabc",
+            ""
+        ));
+        assert!(is_crx_download(
+            "https://example.org/file",
+            "C:\\Downloads\\njcickgebhnpgmoodjdgohkclfplejli_59136.crx"
+        ));
+        assert!(!is_crx_download("https://example.org/setup.exe", "C:\\Downloads\\setup.exe"));
+        assert!(is_builtin_extension("mhjfbmdgcfjbbpaeojofohoefgiehjai"));
+        assert!(is_builtin_extension("dgiklkfkllikcanfonkcabmbdfmgleag"));
+        assert!(!is_builtin_extension("njcickgebhnpgmoodjdgohkclfplejli"));
+    }
 }

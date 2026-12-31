@@ -55,6 +55,8 @@ pub enum UserEvent {
     UpdateFound(UpdateInfo),
     ExtensionsLoaded(Vec<native::ExtensionInfo>),
     ExtensionActionDone(String, bool),
+    InstallCrx { uri: String, ext_id: String },
+    ExtensionReadyToInstall(PathBuf),
 }
 
 struct Tab {
@@ -777,6 +779,15 @@ impl Browser {
             "extension_open_folder" => {
                 native::open_extensions_folder();
             }
+            "extension_install_store" => {
+                let raw = cmd.text.trim().to_string();
+                if let Some(ext_id) = native::extract_extension_id(&raw) {
+                    let url = native::chrome_webstore_crx_url(&ext_id);
+                    native::install_crx_background(url, ext_id, self.proxy.clone());
+                } else {
+                    self.notice = "Wklej poprawny link z Chrome Web Store lub 32-znakowe ID rozszerzenia.".into();
+                }
+            }
             "extension_add" => {
                 if let Some(folder) = native::pick_extension_folder(&self.windows[win_idx].window) {
                     if let Err(err) = self.ensure_extension_host(win_idx) {
@@ -802,10 +813,11 @@ impl Browser {
             }
             "extension_remove" => {
                 if !cmd.text.is_empty() {
+                    let ext_id = cmd.text.clone();
                     if let Err(err) = self.ensure_extension_host(win_idx) {
                         self.notice = format!("Nie udało się uruchomić silnika rozszerzeń: {err}");
                     } else if let Some(view) = self.active_extension_view() {
-                        if let Err(err) = native::remove_extension(view, cmd.text, self.proxy.clone()) {
+                        if let Err(err) = native::remove_extension(view, ext_id, self.proxy.clone()) {
                             self.notice = format!("Błąd usuwania rozszerzenia: {err}");
                         }
                     }
@@ -1161,6 +1173,24 @@ impl Browser {
                 self.notice = msg;
                 if ok && !self.windows.is_empty() {
                     self.refresh_extensions(0);
+                }
+            }
+            UserEvent::InstallCrx { uri, ext_id } => {
+                if !self.windows.is_empty() {
+                    self.windows[0].extensions_open = true;
+                    let _ = self.windows[0].resize();
+                }
+                native::install_crx_background(uri, ext_id, self.proxy.clone());
+            }
+            UserEvent::ExtensionReadyToInstall(folder) => {
+                if !self.windows.is_empty() {
+                    if let Err(err) = self.ensure_extension_host(0) {
+                        self.notice = format!("Nie udało się uruchomić silnika rozszerzeń: {err}");
+                    } else if let Some(view) = self.active_extension_view() {
+                        if let Err(err) = native::add_extension(view, &folder, self.proxy.clone()) {
+                            self.notice = err;
+                        }
+                    }
                 }
             }
         }
