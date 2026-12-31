@@ -84,7 +84,7 @@
       display: flex;
       align-items: center;
       padding: 0 0 0 10px;
-      gap: 9px;
+      gap: 8px;
       -webkit-app-region: drag;
       user-select: none
     }
@@ -101,30 +101,76 @@
       font-size: 13px;
       letter-spacing: .07em;
       padding: 0 8px;
-      color: var(--accent)
+      color: var(--accent);
+      flex-shrink: 0
+    }
+
+    .tabs-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      -webkit-app-region: drag
     }
 
     #tabs {
       display: flex;
+      align-items: center;
       gap: 4px;
       overflow-x: auto;
-      scrollbar-width: thin;
-      flex: 1;
+      overflow-y: hidden;
+      scrollbar-width: none;
+      flex: 0 1 auto;
       min-width: 0;
-      height: 36px
+      height: 36px;
+      scroll-behavior: smooth
+    }
+
+    #tabs::-webkit-scrollbar {
+      display: none
     }
 
     .tab {
       display: flex;
       align-items: center;
-      min-width: 120px;
+      width: 200px;
+      min-width: 110px;
       max-width: 220px;
-      flex: 1;
+      flex: 0 1 200px;
       border-radius: 8px;
       background: #191f28;
       border: 1px solid transparent;
       user-select: none;
-      transition: transform 0.12s ease, opacity 0.12s ease, border-color 0.12s ease;
+      transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease, transform 0.12s ease;
+    }
+
+    .new-tab-btn {
+      width: 32px;
+      height: 32px;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      color: #b9c3cf;
+      padding: 0;
+      transition: background 0.12s ease, color 0.12s ease, transform 0.12s ease;
+    }
+
+    .new-tab-btn:hover {
+      background: #28313c;
+      color: #fff
+    }
+
+    .new-tab-btn:active {
+      transform: scale(0.92)
+    }
+
+    .new-tab-btn svg,
+    .icon svg {
+      display: block
     }
 
     .tab.dragging {
@@ -416,7 +462,8 @@
       color: #9ca9b7
     }
 
-    #downloads {
+    #downloads,
+    #extensions {
       position: absolute;
       left: 0;
       right: 0;
@@ -427,36 +474,42 @@
       padding: 12px 18px
     }
 
-    .download-heading {
+    .download-heading,
+    .panel-heading {
       display: flex;
       align-items: center;
       justify-content: space-between;
       margin-bottom: 8px
     }
 
-    .download-title-group {
+    .download-title-group,
+    .panel-title-group {
       display: flex;
       align-items: baseline;
       gap: 12px
     }
 
-    .download-heading h2 {
+    .download-heading h2,
+    .panel-heading h2 {
       font-size: 14px;
       margin: 0
     }
 
-    .download-sub {
+    .download-sub,
+    .panel-sub {
       color: var(--muted);
       font-size: 11px
     }
 
-    .download-header-actions {
+    .download-header-actions,
+    .panel-header-actions {
       display: flex;
       align-items: center;
       gap: 8px
     }
 
-    .download-header-actions button {
+    .download-header-actions button,
+    .panel-header-actions button {
       border: 1px solid #38434f;
       padding: 4px 10px;
       font-size: 11px;
@@ -464,22 +517,110 @@
       color: #cdd6df
     }
 
-    .download-header-actions button:hover {
+    .download-header-actions button:hover,
+    .panel-header-actions button:hover {
       background: #232c37;
       color: #fff
     }
 
-    .download-header-actions #downloads-close {
+    .panel-header-actions button.btn-primary {
+      background: var(--accent);
+      color: #14251e;
+      font-weight: 600;
+      border-color: var(--accent)
+    }
+
+    .panel-header-actions button.btn-primary:hover {
+      background: #bef3d8;
+      color: #14251e
+    }
+
+    .download-header-actions #downloads-close,
+    .panel-header-actions #extensions-close {
       border: 0;
       font-size: 16px;
       padding: 0 6px;
       line-height: 1
     }
 
-    #download-list {
+    #download-list,
+    #extension-list {
       overflow-y: auto;
       height: 160px;
       scrollbar-width: thin
+    }
+
+    .ext-item {
+      display: grid;
+      grid-template-columns: minmax(180px, 1fr) 110px 180px;
+      align-items: center;
+      gap: 14px;
+      border-bottom: 1px solid var(--line);
+      padding: 9px 0
+    }
+
+    .ext-name {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 12px;
+      font-weight: 600
+    }
+
+    .ext-id {
+      color: var(--muted);
+      font-size: 10px;
+      font-family: ui-monospace, Consolas, monospace;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis
+    }
+
+    .ext-badge {
+      font-size: 11px;
+      color: var(--muted);
+      text-align: center;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid #303945;
+      background: #1a2029
+    }
+
+    .ext-badge.on {
+      color: var(--accent);
+      border-color: #2f5c4a;
+      background: #1b2f28
+    }
+
+    .ext-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px
+    }
+
+    .ext-actions button {
+      border: 1px solid #3b4652;
+      padding: 5px 10px;
+      font-size: 11px;
+      border-radius: 6px
+    }
+
+    .ext-actions button.btn-danger:hover {
+      border-color: #b8424c;
+      background: #3a1f24;
+      color: #ffd6d9
+    }
+
+    #extensions-toggle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center
+    }
+
+    #extensions-toggle[aria-expanded=true] {
+      color: var(--accent);
+      background: #233b32
     }
 
     .download {
@@ -727,8 +868,14 @@
 <body>
   <header>
     <div class="tabbar"><span class="wordmark">FASTIUM</span>
-      <div id="tabs" role="tablist" aria-label="Karty"></div><button class="icon" id="new" title="Nowa karta (Ctrl+T)"
-        aria-label="Nowa karta">+</button>
+      <div class="tabs-strip" id="tabs-strip">
+        <div id="tabs" role="tablist" aria-label="Karty"></div>
+        <button class="new-tab-btn" id="new" title="Nowa karta (Ctrl+T)" aria-label="Nowa karta">
+          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path d="M7 2.25v9.5M2.25 7h9.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
       <div class="win-controls"><button class="win-btn" id="win-min" title="Minimalizuj"
           aria-label="Minimalizuj">&#x2014;</button><button class="win-btn" id="win-max" title="Maksymalizuj"
           aria-label="Maksymalizuj">&#x25A2;</button><button class="win-btn win-close" id="win-close" title="Zamknij"
@@ -746,6 +893,13 @@
         aria-pressed="true">Ochrona</button>
       <button class="pill" id="awake" title="Pozostaw aktywną kartę działającą w tle (np. rozmowa lub formularz)"
         aria-pressed="false">Nie usypiaj</button>
+      <button class="icon" id="extensions-toggle" title="Rozszerzenia" aria-label="Rozszerzenia"
+        aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+          stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>
+        </svg>
+      </button>
       <button class="icon" id="downloads-toggle" title="Pobieranie (Ctrl+J)" aria-label="Pobieranie"
         aria-expanded="false">↓</button>
     </nav>
@@ -782,6 +936,21 @@
     </div>
     <div id="download-list"></div>
   </section>
+  <section id="extensions" aria-label="Rozszerzenia przeglądarki" hidden>
+    <div class="panel-heading">
+      <div class="panel-title-group">
+        <h2>Rozszerzenia</h2>
+        <span class="panel-sub">Rozpakowane rozszerzenia Chrome/Edge (folder z manifest.json).</span>
+      </div>
+      <div class="panel-header-actions">
+        <button id="extensions-add" class="btn-primary" title="Wybierz folder rozszerzenia">Dodaj folder...</button>
+        <button id="extensions-open-folder" title="Otwórz folder rozszerzeń Fastium">Folder rozszerzeń</button>
+        <button id="extensions-refresh" title="Odśwież listę rozszerzeń">Odśwież</button>
+        <button id="extensions-close" aria-label="Zamknij panel rozszerzeń">×</button>
+      </div>
+    </div>
+    <div id="extension-list"></div>
+  </section>
   <aside id="update-toast" aria-label="Powiadomienie o aktualizacji" hidden>
     <div class="update-icon" aria-hidden="true">🚀</div>
     <div class="update-info">
@@ -800,11 +969,15 @@
     const $ = id => document.getElementById(id);
     const send = (action, extra = {}) => window.ipc.postMessage(JSON.stringify({ action, ...extra }));
     let state = null, lastActive = null;
-    const tabNodes = new Map(), downloadNodes = new Map();
-    const tabCache = new Map(), downloadCache = new Map();
+    const tabNodes = new Map(), downloadNodes = new Map(), extensionNodes = new Map();
+    const tabCache = new Map(), downloadCache = new Map(), extensionCache = new Map();
     window.focusAddress = () => { $('address').focus(); $('address').select(); };
     for (const action of ['new', 'back', 'forward', 'home', 'block', 'awake']) $(action).onclick = () => send(action);
     for (const id of ['downloads-toggle', 'downloads-close']) $(id).onclick = () => send('downloads');
+    for (const id of ['extensions-toggle', 'extensions-close']) $(id).onclick = () => send('extensions');
+    $('extensions-add').onclick = () => send('extension_add');
+    $('extensions-open-folder').onclick = () => send('extension_open_folder');
+    $('extensions-refresh').onclick = () => send('extensions_refresh');
     $('downloads-open-folder').onclick = () => send('open_downloads_folder');
     $('downloads-clear').onclick = () => send('clear_completed');
     $('update-confirm').onclick = () => send('update_now');
@@ -812,6 +985,12 @@
     $('win-min').onclick = () => send('window_minimize');
     $('win-max').onclick = () => send('window_maximize');
     $('win-close').onclick = () => send('window_close');
+    $('tabs').addEventListener('wheel', e => {
+      if (e.deltaY !== 0 && $('tabs').scrollWidth > $('tabs').clientWidth) {
+        e.preventDefault();
+        $('tabs').scrollLeft += e.deltaY;
+      }
+    }, { passive: false });
     $('reload').onclick = () => send(state?.tabs.find(t => t.id === state.active)?.loading ? 'stop' : 'reload');
     $('address-form').onsubmit = e => { e.preventDefault(); send('navigate', { text: $('address').value }); $('address').blur(); };
     $('search-form').onsubmit = e => { e.preventDefault(); const q = $('search').value.trim(); if (q) send('navigate', { text: 'https://www.google.com/search?q=' + encodeURIComponent(q) }); };
@@ -881,7 +1060,8 @@
               }
               if (dragging) {
                 const tabsRect = tabsContainer.getBoundingClientRect();
-                const isOutside = me.clientY > tabsRect.bottom + 25 || me.clientY < tabsRect.top - 20 || me.clientX < tabsRect.left - 20 || me.clientX > tabsRect.right + 20;
+                const stripRect = $('tabs-strip').getBoundingClientRect();
+                const isOutside = me.clientY > stripRect.bottom + 25 || me.clientY < stripRect.top - 20 || me.clientX < stripRect.left - 20 || me.clientX > stripRect.right + 20;
                 node.classList.toggle('detach-candidate', isOutside);
 
                 if (!isOutside) {
@@ -1114,6 +1294,78 @@
       }
       $('downloads-clear').hidden = !items.some(d => d.state !== 'running');
     }
+    function renderExtensions(items) {
+      const list = Array.isArray(items) ? items : [];
+      const ids = new Set(list.map(ext => ext.id));
+      for (const [id, node] of extensionNodes) {
+        if (!ids.has(id)) {
+          node.remove();
+          extensionNodes.delete(id);
+          extensionCache.delete(id);
+        }
+      }
+      let empty = $('extension-empty');
+      if (!list.length) {
+        if (!empty) {
+          empty = document.createElement('div');
+          empty.id = 'extension-empty';
+          empty.className = 'empty';
+          empty.textContent = 'Brak zainstalowanych rozszerzeń. Kliknij „Dodaj folder...”, aby załadować rozpakowane rozszerzenie z plikiem manifest.json.';
+          $('extension-list').append(empty);
+        }
+      } else if (empty) {
+        empty.remove();
+      }
+      for (const ext of list) {
+        let node = extensionNodes.get(ext.id);
+        if (!node) {
+          node = document.createElement('article');
+          node.className = 'ext-item';
+          const info = document.createElement('div');
+          const name = document.createElement('div');
+          name.className = 'ext-name';
+          const idLine = document.createElement('div');
+          idLine.className = 'ext-id';
+          info.append(name, idLine);
+          const badge = document.createElement('span');
+          badge.className = 'ext-badge';
+          const actions = document.createElement('div');
+          actions.className = 'ext-actions';
+          const toggle = document.createElement('button');
+          toggle.dataset.action = 'extension_toggle';
+          toggle.onclick = () => {
+            const current = extensionCache.get(ext.id);
+            const nextEnabled = current ? !current.enabled : false;
+            send('extension_toggle', { text: ext.id, id: nextEnabled ? 1 : 0 });
+          };
+          const remove = document.createElement('button');
+          remove.dataset.action = 'extension_remove';
+          remove.className = 'btn-danger';
+          remove.textContent = 'Usuń';
+          remove.onclick = () => send('extension_remove', { text: ext.id });
+          actions.append(toggle, remove);
+          node.append(info, badge, actions);
+          $('extension-list').append(node);
+          extensionNodes.set(ext.id, node);
+        }
+        const prev = extensionCache.get(ext.id);
+        if (!prev || prev.name !== ext.name || prev.enabled !== ext.enabled) {
+          const nameNode = node.querySelector('.ext-name');
+          nameNode.textContent = ext.name || ext.id;
+          nameNode.title = ext.name || ext.id;
+          const idNode = node.querySelector('.ext-id');
+          idNode.textContent = ext.id;
+          idNode.title = ext.id;
+          const badge = node.querySelector('.ext-badge');
+          badge.textContent = ext.enabled ? 'Włączone' : 'Wyłączone';
+          badge.classList.toggle('on', Boolean(ext.enabled));
+          const toggle = node.querySelector('[data-action=extension_toggle]');
+          toggle.textContent = ext.enabled ? 'Wyłącz' : 'Włącz';
+          toggle.title = ext.enabled ? 'Wyłącz rozszerzenie' : 'Włącz rozszerzenie';
+          extensionCache.set(ext.id, { name: ext.name, enabled: Boolean(ext.enabled) });
+        }
+      }
+    }
     window.render = s => {
       state = s;
       renderTabs(s);
@@ -1127,13 +1379,21 @@
       $('reload').textContent = tab.loading ? '×' : '↻'; $('reload').title = tab.loading ? 'Zatrzymaj' : 'Odśwież (Ctrl+R)';
       $('reload').setAttribute('aria-label', tab.loading ? 'Zatrzymaj' : 'Odśwież');
       $('block').setAttribute('aria-pressed', String(s.blocking)); $('awake').setAttribute('aria-pressed', String(tab.awake));
-      $('dashboard').hidden = !tab.home; $('dashboard').style.bottom = (s.downloadsOpen ? 248 : 28) + 'px';
-      $('downloads').hidden = !s.downloadsOpen; $('downloads-toggle').setAttribute('aria-expanded', String(s.downloadsOpen));
+      const extOpen = Boolean(s.extensionsOpen);
+      const anyPanel = Boolean(s.downloadsOpen || extOpen);
+      $('dashboard').hidden = !tab.home; $('dashboard').style.bottom = (anyPanel ? 248 : 28) + 'px';
+      $('downloads').hidden = !s.downloadsOpen; $('downloads-toggle').setAttribute('aria-expanded', String(Boolean(s.downloadsOpen)));
+      $('extensions').hidden = !extOpen; $('extensions-toggle').setAttribute('aria-expanded', String(extOpen));
       const hasActive = s.downloads.some(d => d.state === 'running');
       $('downloads-toggle').classList.toggle('active-download', hasActive);
-      $('notice').textContent = s.notice || (tab.loading ? 'Ładowanie…' : ('Fastium v' + s.version)); $('notice').title = s.notice || ('Fastium v' + s.version);
-      $('stats').textContent = `${s.blocking ? 'Ochrona włączona' : 'Ochrona wyłączona'} · Zablokowano: ${s.blocked} · Uśpione: ${s.tabs.filter(t => t.sleeping).length}`;
+      const ver = s.version ? ('v' + s.version) : '';
+      const idleLabel = ver ? ('Fastium ' + ver) : 'Fastium';
+      $('notice').textContent = s.notice || (tab.loading ? 'Ładowanie…' : idleLabel); $('notice').title = s.notice || idleLabel;
+      const extCount = Array.isArray(s.extensions) ? s.extensions.filter(e => e.enabled).length : 0;
+      const extPart = extCount > 0 ? ` · Rozszerzenia: ${extCount}` : '';
+      $('stats').textContent = `${s.blocking ? 'Ochrona włączona' : 'Ochrona wyłączona'} · Zablokowano: ${s.blocked} · Uśpione: ${s.tabs.filter(t => t.sleeping).length}${extPart}`;
       renderDownloads(s.downloads);
+      renderExtensions(s.extensions);
       if (s.update) {
         $('update-version').textContent = 'v' + s.update.version;
         $('update-toast').hidden = false;

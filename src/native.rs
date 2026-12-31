@@ -512,3 +512,247 @@ pub fn current_uri(view: &WebView) -> Option<String> {
     }
     None
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtensionInfo {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+pub fn get_extensions_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?;
+    let dir = base.join("Fastium").join("Extensions");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+pub fn open_extensions_folder() {
+    if let Some(dir) = get_extensions_path() {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+}
+
+pub fn pick_extension_folder(window: &tao::window::Window) -> Option<std::path::PathBuf> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::Win32::{
+        Foundation::HWND,
+        System::Com::{CoCreateInstance, CLSCTX_ALL},
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, IShellItem, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+            FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        },
+    };
+    let owner = HWND(window.hwnd() as _);
+    // SAFETY: called on the STA UI thread; returned PWSTR is freed by take_pwstr.
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let mut options = dialog.GetOptions().ok()?;
+        options |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        dialog.SetOptions(options).ok()?;
+        let _ = dialog.SetTitle(w!("Wybierz folder rozszerzenia (manifest.json)"));
+        if dialog.Show(owner).is_err() {
+            return None;
+        }
+        let item: IShellItem = dialog.GetResult().ok()?;
+        let path_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = take_pwstr(path_pwstr);
+        if path_str.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(path_str))
+        }
+    }
+}
+
+fn profile7(view: &WebView) -> windows::core::Result<ICoreWebView2Profile7> {
+    // SAFETY: valid controller and profile on the STA UI thread.
+    unsafe {
+        core(view)?
+            .cast::<ICoreWebView2_13>()?
+            .Profile()?
+            .cast::<ICoreWebView2Profile7>()
+    }
+}
+
+pub fn list_extensions(view: &WebView, proxy: EventLoopProxy<UserEvent>) -> windows::core::Result<()> {
+    let profile = profile7(view)?;
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+        let mut items = Vec::new();
+        if result.is_ok() {
+            if let Some(list) = list {
+                unsafe {
+                    let mut count = 0u32;
+                    if list.Count(&mut count).is_ok() {
+                        for i in 0..count {
+                            if let Ok(ext) = list.GetValueAtIndex(i) {
+                                let mut id_pwstr = PWSTR::null();
+                                let mut name_pwstr = PWSTR::null();
+                                let mut enabled = BOOL(0);
+                                let id = if ext.Id(&mut id_pwstr).is_ok() {
+                                    take_pwstr(id_pwstr)
+                                } else {
+                                    String::new()
+                                };
+                                let name = if ext.Name(&mut name_pwstr).is_ok() {
+                                    take_pwstr(name_pwstr)
+                                } else {
+                                    String::new()
+                                };
+                                let _ = ext.IsEnabled(&mut enabled);
+                                if !id.is_empty() {
+                                    items.push(ExtensionInfo {
+                                        id,
+                                        name,
+                                        enabled: enabled.as_bool(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = proxy.send_event(UserEvent::ExtensionsLoaded(items));
+        Ok(())
+    }));
+    // SAFETY: COM retains the callback until asynchronous completion on UI thread.
+    unsafe { profile.GetBrowserExtensions(&handler) }
+}
+
+pub fn add_extension(
+    view: &WebView,
+    folder: &std::path::Path,
+    proxy: EventLoopProxy<UserEvent>,
+) -> std::result::Result<(), String> {
+    if !folder.join("manifest.json").is_file() {
+        return Err("Wybrany folder nie zawiera pliku manifest.json.".into());
+    }
+    let profile = profile7(view)
+        .map_err(|e| format!("Rozszerzenia nie są obsługiwane przez ten runtime WebView2: {e}"))?;
+    let path_h = windows::core::HSTRING::from(folder.to_string_lossy().as_ref());
+    let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(move |result, ext| {
+        if let Err(err) = result {
+            let _ = proxy.send_event(UserEvent::ExtensionActionDone(
+                format!("Nie udało się dodać rozszerzenia: {err}"),
+                false,
+            ));
+        } else {
+            let name = ext
+                .and_then(|e| unsafe {
+                    let mut p = PWSTR::null();
+                    e.Name(&mut p).ok()?;
+                    Some(take_pwstr(p))
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Rozszerzenie".into());
+            let _ = proxy.send_event(UserEvent::ExtensionActionDone(
+                format!("Dodano rozszerzenie: {name}. Odśwież otwarte karty, aby je zastosować."),
+                true,
+            ));
+        }
+        Ok(())
+    }));
+    // SAFETY: path_h lives for the synchronous COM call; handler is retained by COM.
+    unsafe {
+        profile
+            .AddBrowserExtension(&path_h, &handler)
+            .map_err(|e| format!("Nie udało się uruchomić ładowania rozszerzenia: {e}"))
+    }
+}
+
+pub fn set_extension_enabled(
+    view: &WebView,
+    ext_id: String,
+    enabled: bool,
+    proxy: EventLoopProxy<UserEvent>,
+) -> windows::core::Result<()> {
+    let profile = profile7(view)?;
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+        if result.is_err() {
+            let _ = proxy.send_event(UserEvent::ExtensionActionDone(
+                "Nie udało się odczytać listy rozszerzeń.".into(),
+                false,
+            ));
+            return Ok(());
+        }
+        let Some(list) = list else { return Ok(()) };
+        unsafe {
+            let mut count = 0u32;
+            if list.Count(&mut count).is_ok() {
+                for i in 0..count {
+                    if let Ok(ext) = list.GetValueAtIndex(i) {
+                        let mut id_pwstr = PWSTR::null();
+                        if ext.Id(&mut id_pwstr).is_ok() && take_pwstr(id_pwstr) == ext_id {
+                            let done_proxy = proxy.clone();
+                            let label = if enabled { "Włączono" } else { "Wyłączono" };
+                            let cb = BrowserExtensionEnableCompletedHandler::create(Box::new(move |res| {
+                                let (msg, ok) = match res {
+                                    Ok(()) => (format!("{label} rozszerzenie."), true),
+                                    Err(err) => (format!("Błąd zmiany stanu rozszerzenia: {err}"), false),
+                                };
+                                let _ = done_proxy.send_event(UserEvent::ExtensionActionDone(msg, ok));
+                                Ok(())
+                            }));
+                            let _ = ext.Enable(BOOL(enabled as i32), &cb);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = proxy.send_event(UserEvent::ExtensionActionDone(
+            "Nie znaleziono rozszerzenia.".into(),
+            false,
+        ));
+        Ok(())
+    }));
+    unsafe { profile.GetBrowserExtensions(&handler) }
+}
+
+pub fn remove_extension(
+    view: &WebView,
+    ext_id: String,
+    proxy: EventLoopProxy<UserEvent>,
+) -> windows::core::Result<()> {
+    let profile = profile7(view)?;
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+        if result.is_err() {
+            let _ = proxy.send_event(UserEvent::ExtensionActionDone(
+                "Nie udało się odczytać listy rozszerzeń.".into(),
+                false,
+            ));
+            return Ok(());
+        }
+        let Some(list) = list else { return Ok(()) };
+        unsafe {
+            let mut count = 0u32;
+            if list.Count(&mut count).is_ok() {
+                for i in 0..count {
+                    if let Ok(ext) = list.GetValueAtIndex(i) {
+                        let mut id_pwstr = PWSTR::null();
+                        if ext.Id(&mut id_pwstr).is_ok() && take_pwstr(id_pwstr) == ext_id {
+                            let done_proxy = proxy.clone();
+                            let cb = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |res| {
+                                let (msg, ok) = match res {
+                                    Ok(()) => ("Usunięto rozszerzenie.".into(), true),
+                                    Err(err) => (format!("Błąd usuwania rozszerzenia: {err}"), false),
+                                };
+                                let _ = done_proxy.send_event(UserEvent::ExtensionActionDone(msg, ok));
+                                Ok(())
+                            }));
+                            let _ = ext.Remove(&cb);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = proxy.send_event(UserEvent::ExtensionActionDone(
+            "Nie znaleziono rozszerzenia.".into(),
+            false,
+        ));
+        Ok(())
+    }));
+    unsafe { profile.GetBrowserExtensions(&handler) }
+}

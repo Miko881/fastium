@@ -52,6 +52,8 @@ pub enum UserEvent {
     Close,
     Favicon(u64, String),
     UpdateFound(UpdateInfo),
+    ExtensionsLoaded(Vec<native::ExtensionInfo>),
+    ExtensionActionDone(String, bool),
 }
 
 struct Tab {
@@ -99,7 +101,9 @@ struct RenderSummary {
     blocking: bool,
     blocked: u64,
     downloads_open: bool,
+    extensions_open: bool,
     downloads: Vec<DownloadSummary>,
+    extensions: Vec<native::ExtensionInfo>,
     notice: String,
     update_version: Option<String>,
 }
@@ -111,6 +115,7 @@ struct WindowState {
     tabs: Vec<Tab>,
     active: u64,
     downloads_open: bool,
+    extensions_open: bool,
     ready: bool,
     last_snapshot: String,
     last_summary: Option<RenderSummary>,
@@ -124,7 +129,7 @@ impl WindowState {
 
     fn content_bounds(&self) -> Rect {
         let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
-        let bottom = FOOTER + if self.downloads_open { DOWNLOAD_PANEL } else { 0.0 };
+        let bottom = FOOTER + if self.downloads_open || self.extensions_open { DOWNLOAD_PANEL } else { 0.0 };
         Rect {
             position: LogicalPosition::new(0.0, TOOLBAR).into(),
             size: LogicalSize::new(size.width.max(1.0), (size.height - TOOLBAR - bottom).max(1.0)).into(),
@@ -186,17 +191,20 @@ impl WindowState {
         notice: &str,
         update: &Option<UpdateInfo>,
         downloads: &[crate::native::Download],
+        extensions: &[native::ExtensionInfo],
         blocking: bool,
         blocked: u64,
     ) -> bool {
         if self.active != prev.active
             || self.downloads_open != prev.downloads_open
+            || self.extensions_open != prev.extensions_open
             || blocking != prev.blocking
             || blocked != prev.blocked
             || notice != prev.notice
             || update.as_ref().map(|u| u.version.as_str()) != prev.update_version.as_deref()
             || self.tabs.len() != prev.tabs.len()
             || downloads.len() != prev.downloads.len()
+            || extensions != prev.extensions.as_slice()
         {
             return true;
         }
@@ -239,13 +247,14 @@ impl WindowState {
         notice: &str,
         update: &Option<UpdateInfo>,
         downloads: &Downloads,
+        extensions: &[native::ExtensionInfo],
         blocking: bool,
         blocked: u64,
     ) -> Result<()> {
         if !self.ready { return Ok(()); }
         let dls = downloads.borrow();
         if let Some(prev) = &self.last_summary {
-            if !self.is_state_dirty(prev, notice, update, &dls, blocking, blocked) {
+            if !self.is_state_dirty(prev, notice, update, &dls, extensions, blocking, blocked) {
                 return Ok(());
             }
         }
@@ -263,6 +272,8 @@ impl WindowState {
             "blocked": blocked,
             "downloadsOpen": self.downloads_open,
             "downloads": *dls,
+            "extensionsOpen": self.extensions_open,
+            "extensions": extensions,
             "notice": notice,
             "update": update,
             "version": env!("CARGO_PKG_VERSION"),
@@ -288,6 +299,7 @@ impl WindowState {
             blocking,
             blocked,
             downloads_open: self.downloads_open,
+            extensions_open: self.extensions_open,
             downloads: dls.iter().map(|d| DownloadSummary {
                 id: d.id,
                 path: d.path.clone(),
@@ -298,6 +310,7 @@ impl WindowState {
                 resumable: d.resumable,
                 reason: d.reason,
             }).collect(),
+            extensions: extensions.to_vec(),
             notice: notice.to_string(),
             update_version: update.as_ref().map(|u| u.version.clone()),
         });
@@ -312,6 +325,8 @@ struct Browser {
     proxy: EventLoopProxy<UserEvent>,
     downloads: Downloads,
     next_download: Rc<Cell<u64>>,
+    extensions: Vec<native::ExtensionInfo>,
+    extension_host: Option<WebView>,
     blocking: Rc<Cell<bool>>,
     blocked: Rc<Cell<u64>>,
     next_tab: u64,
@@ -344,6 +359,8 @@ impl Browser {
             proxy: proxy.clone(),
             downloads: Rc::new(RefCell::new(Vec::new())),
             next_download: Rc::new(Cell::new(1)),
+            extensions: Vec::new(),
+            extension_host: None,
             blocking: Rc::new(Cell::new(true)),
             blocked: Rc::new(Cell::new(0)),
             next_tab: 1,
@@ -418,6 +435,7 @@ impl Browser {
             tabs: vec![initial_tab],
             active: initial_tab_id,
             downloads_open: false,
+            extensions_open: false,
             ready: false,
             last_snapshot: String::new(),
             last_summary: None,
@@ -449,6 +467,7 @@ impl Browser {
         let window = &self.windows[win_idx].window;
         let view = WebViewBuilder::with_web_context(&mut self.context)
             .with_additional_browser_args(self.browser_args)
+            .with_browser_extensions_enabled(true)
             .with_visible(false)
             .with_devtools(cfg!(debug_assertions))
             .with_navigation_handler(|url| policy::web_url(&url).is_some())
@@ -463,9 +482,54 @@ impl Browser {
                 let _ = load_proxy.send_event(UserEvent::Loading(tab_id, matches!(event, PageLoadEvent::Started)));
             })
             .build_as_child(window)?;
+        self.extension_host = None;
         native::attach(&view, tab_id, self.proxy.clone(), self.blocking.clone(), self.blocked.clone(),
             self.downloads.clone(), self.next_download.clone())?;
         Ok(view)
+    }
+
+    fn first_tab_view_pos(&self) -> Option<(usize, usize)> {
+        for (wi, w) in self.windows.iter().enumerate() {
+            for (ti, t) in w.tabs.iter().enumerate() {
+                if t.view.is_some() {
+                    return Some((wi, ti));
+                }
+            }
+        }
+        None
+    }
+
+    fn ensure_extension_host(&mut self, win_idx: usize) -> Result<()> {
+        if self.first_tab_view_pos().is_some() || self.extension_host.is_some() {
+            return Ok(());
+        }
+        let window = &self.windows[win_idx].window;
+        let host = WebViewBuilder::with_web_context(&mut self.context)
+            .with_additional_browser_args(self.browser_args)
+            .with_browser_extensions_enabled(true)
+            .with_visible(false)
+            .build_as_child(window)?;
+        self.extension_host = Some(host);
+        Ok(())
+    }
+
+    fn active_extension_view(&self) -> Option<&WebView> {
+        if let Some((wi, ti)) = self.first_tab_view_pos() {
+            return self.windows[wi].tabs[ti].view.as_ref();
+        }
+        self.extension_host.as_ref()
+    }
+
+    fn refresh_extensions(&mut self, win_idx: usize) {
+        if let Err(err) = self.ensure_extension_host(win_idx) {
+            self.notice = format!("Nie udało się uruchomić silnika rozszerzeń: {err}");
+            return;
+        }
+        if let Some(view) = self.active_extension_view() {
+            if let Err(err) = native::list_extensions(view, self.proxy.clone()) {
+                self.notice = format!("Rozszerzenia niedostępne: {err}");
+            }
+        }
     }
 
     fn create_window(
@@ -528,6 +592,7 @@ impl Browser {
             tabs: vec![tab],
             active: tab_id,
             downloads_open: false,
+            extensions_open: false,
             ready: false,
             last_snapshot: String::new(),
             last_summary: None,
@@ -633,6 +698,9 @@ impl Browser {
         if let Some(pos) = self.windows.iter().position(|w| w.id == window_id) {
             self.windows.remove(pos);
         }
+        if self.windows.is_empty() {
+            self.extension_host = None;
+        }
     }
 
     fn command(
@@ -686,7 +754,59 @@ impl Browser {
             "focus" => self.windows[win_idx].focus_address()?,
             "downloads" => {
                 self.windows[win_idx].downloads_open = !self.windows[win_idx].downloads_open;
+                if self.windows[win_idx].downloads_open {
+                    self.windows[win_idx].extensions_open = false;
+                }
                 self.windows[win_idx].resize()?;
+            }
+            "extensions" => {
+                let open = !self.windows[win_idx].extensions_open;
+                self.windows[win_idx].extensions_open = open;
+                if open {
+                    self.windows[win_idx].downloads_open = false;
+                    self.refresh_extensions(win_idx);
+                }
+                self.windows[win_idx].resize()?;
+            }
+            "extensions_refresh" => {
+                self.refresh_extensions(win_idx);
+            }
+            "extension_open_folder" => {
+                native::open_extensions_folder();
+            }
+            "extension_add" => {
+                if let Some(folder) = native::pick_extension_folder(&self.windows[win_idx].window) {
+                    if let Err(err) = self.ensure_extension_host(win_idx) {
+                        self.notice = format!("Nie udało się uruchomić silnika rozszerzeń: {err}");
+                    } else if let Some(view) = self.active_extension_view() {
+                        if let Err(err) = native::add_extension(view, &folder, self.proxy.clone()) {
+                            self.notice = err;
+                        }
+                    }
+                }
+            }
+            "extension_toggle" => {
+                if !cmd.text.is_empty() {
+                    let enable = cmd.id != 0;
+                    if let Err(err) = self.ensure_extension_host(win_idx) {
+                        self.notice = format!("Nie udało się uruchomić silnika rozszerzeń: {err}");
+                    } else if let Some(view) = self.active_extension_view() {
+                        if let Err(err) = native::set_extension_enabled(view, cmd.text, enable, self.proxy.clone()) {
+                            self.notice = format!("Błąd zmiany stanu rozszerzenia: {err}");
+                        }
+                    }
+                }
+            }
+            "extension_remove" => {
+                if !cmd.text.is_empty() {
+                    if let Err(err) = self.ensure_extension_host(win_idx) {
+                        self.notice = format!("Nie udało się uruchomić silnika rozszerzeń: {err}");
+                    } else if let Some(view) = self.active_extension_view() {
+                        if let Err(err) = native::remove_extension(view, cmd.text, self.proxy.clone()) {
+                            self.notice = format!("Błąd usuwania rozszerzenia: {err}");
+                        }
+                    }
+                }
             }
             "block" => {
                 self.blocking.set(!self.blocking.get());
@@ -965,6 +1085,15 @@ impl Browser {
             UserEvent::UpdateFound(info) => {
                 self.update = Some(info);
             }
+            UserEvent::ExtensionsLoaded(list) => {
+                self.extensions = list;
+            }
+            UserEvent::ExtensionActionDone(msg, ok) => {
+                self.notice = msg;
+                if ok && !self.windows.is_empty() {
+                    self.refresh_extensions(0);
+                }
+            }
         }
         Ok(())
     }
@@ -1005,7 +1134,7 @@ impl Browser {
 
     fn render(&mut self) -> Result<()> {
         for win in &mut self.windows {
-            win.render(&self.notice, &self.update, &self.downloads, self.blocking.get(), self.blocked.get())?;
+            win.render(&self.notice, &self.update, &self.downloads, &self.extensions, self.blocking.get(), self.blocked.get())?;
         }
         Ok(())
     }
@@ -1117,7 +1246,6 @@ fn check_github_update(proxy: EventLoopProxy<UserEvent>) {
                                         }
                                     }
                                 }
-                                let _ = proxy.send_event(UserEvent::Command(None, Command::simple("update_found")));
                                 let _ = proxy.send_event(UserEvent::UpdateFound(UpdateInfo {
                                     version: tag.trim_start_matches(['v', 'V']).to_string(),
                                     download_url,

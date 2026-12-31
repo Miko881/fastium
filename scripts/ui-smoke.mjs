@@ -52,10 +52,19 @@ try {
   await call('Page.setDocumentContent', { frameId: frameTree.frame.id, html });
   assert.equal(await evaluate('window.messages[0].action'), 'ready');
   const model = { tabs: [{ id: 1, title: 'Nowa karta', url: 'fastium://newtab', home: true, back: false, forward: false, loading: false, sleeping: false, awake: false }],
-    active: 1, blocking: true, blocked: 0, downloadsOpen: false, downloads: [], notice: '' };
+    active: 1, blocking: true, blocked: 0, downloadsOpen: false, downloads: [], extensionsOpen: false, extensions: [], notice: '', version: '0.1.4' };
   await evaluate(`window.render(${JSON.stringify(model)})`);
   assert.equal(await evaluate('document.querySelector("header").getBoundingClientRect().height'), 100);
   assert.equal(await evaluate('document.querySelector("footer").getBoundingClientRect().height'), 28);
+  // Brave-style "+" button must sit immediately next to the last tab (not pinned near window controls).
+  const oneTabGap = await evaluate(`(() => {
+    const tab = document.querySelector('.tab').getBoundingClientRect();
+    const plus = document.getElementById('new').getBoundingClientRect();
+    const ctrl = document.querySelector('.win-controls').getBoundingClientRect();
+    return { gap: plus.left - tab.right, distFromControls: ctrl.left - plus.right };
+  })()`);
+  assert(oneTabGap.gap >= 0 && oneTabGap.gap <= 14, `Expected "+" right beside tab, got gap=${oneTabGap.gap}`);
+  assert(oneTabGap.distFromControls > 200, `Expected "+" not pinned right, got dist=${oneTabGap.distFromControls}`);
   const shot = await call('Page.captureScreenshot', { format: 'png' });
   writeFileSync(resolve(out, 'dashboard.png'), Buffer.from(shot.data, 'base64'));
   await evaluate('document.getElementById("search").value="żółw & Rust #1";document.getElementById("search-form").requestSubmit()');
@@ -67,6 +76,13 @@ try {
   model.downloadsOpen = true;
   model.downloads = [{ id: 7, path: 'C:\\Downloads\\' + malicious, received: 128, total: 0, state: 'running', resumable: false, reason: 0 }];
   await evaluate(`window.render(${JSON.stringify(model)})`);
+  const twoTabGap = await evaluate(`(() => {
+    const tabs = document.querySelectorAll('.tab');
+    const last = tabs[tabs.length - 1].getBoundingClientRect();
+    const plus = document.getElementById('new').getBoundingClientRect();
+    return plus.left - last.right;
+  })()`);
+  assert(twoTabGap >= 0 && twoTabGap <= 14, `Expected "+" right beside 2nd tab, got ${twoTabGap}`);
   assert.equal(await evaluate('document.querySelectorAll("img").length'), 0);
   assert.equal(await evaluate('document.getElementById("notice").textContent'), malicious);
   assert.equal(await evaluate('document.querySelector("progress").hasAttribute("value")'), false);
@@ -79,8 +95,24 @@ try {
   assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'pause', id: 7 });
   await evaluate('document.querySelector(".tab-select").click()');
   assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'switch', id: 1 });
-  console.log('PASS: dashboard, IPC, search encoding, XSS escaping, download progress/actions, editable omnibox, tab selection.');
-  console.log(`Screenshot: ${resolve(out, 'dashboard.png')}`);
+  // Extensions panel, XSS escaping and IPC actions.
+  model.downloadsOpen = false;
+  model.extensionsOpen = true;
+  model.extensions = [{ id: 'ext_test_1', name: malicious, enabled: true }];
+  await evaluate(`window.render(${JSON.stringify(model)})`);
+  assert.equal(await evaluate('document.getElementById("extensions").getBoundingClientRect().height'), 220);
+  assert.equal(await evaluate('document.querySelectorAll("img").length'), 0);
+  assert.equal(await evaluate('document.querySelector(".ext-name").textContent'), malicious);
+  await evaluate('document.querySelector("[data-action=extension_toggle]").click()');
+  assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'extension_toggle', text: 'ext_test_1', id: 0 });
+  await evaluate('document.querySelector("[data-action=extension_remove]").click()');
+  assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'extension_remove', text: 'ext_test_1' });
+  await evaluate('document.getElementById("extensions-add").click()');
+  assert.deepEqual(await evaluate('window.messages.at(-1)'), { action: 'extension_add' });
+  const shotExt = await call('Page.captureScreenshot', { format: 'png' });
+  writeFileSync(resolve(out, 'extensions.png'), Buffer.from(shotExt.data, 'base64'));
+  console.log('PASS: dashboard, Brave-style + tab button, IPC, search encoding, XSS escaping, downloads, extensions panel, editable omnibox, tab selection.');
+  console.log(`Screenshots: ${resolve(out, 'dashboard.png')}, ${resolve(out, 'extensions.png')}`);
 } finally {
   for (const item of pending.values()) clearTimeout(item.timer);
   processBrowser.kill();
