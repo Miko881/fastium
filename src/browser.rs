@@ -5,7 +5,7 @@ use tao::{event::{Event, WindowEvent}, event_loop::{ControlFlow, EventLoopBuilde
 use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::platform::windows::WindowBuilderExtWindows;
 use wry::{dpi::{LogicalPosition, LogicalSize}, MemoryUsageLevel, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
-use crate::{native::{self, Downloads}, policy};
+use crate::{native::{self, Downloads, PendingNewWindows}, policy};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -46,7 +46,8 @@ pub enum UserEvent {
     Source(u64, String),
     History(u64, bool, bool),
     Loading(u64, bool),
-    Open(String),
+    NewWindowPending,
+    CloseTab(u64),
     Suspended(u64, bool),
     DownloadStarted,
     Close,
@@ -69,6 +70,7 @@ struct Tab {
     suspended: bool,
     suspending: bool,
     keep_awake: bool,
+    opener: Option<u64>,
 }
 
 struct TabSummary {
@@ -325,6 +327,7 @@ struct Browser {
     proxy: EventLoopProxy<UserEvent>,
     downloads: Downloads,
     next_download: Rc<Cell<u64>>,
+    pending_new_windows: PendingNewWindows,
     extensions: Vec<native::ExtensionInfo>,
     extension_host: Option<WebView>,
     blocking: Rc<Cell<bool>>,
@@ -359,6 +362,7 @@ impl Browser {
             proxy: proxy.clone(),
             downloads: Rc::new(RefCell::new(Vec::new())),
             next_download: Rc::new(Cell::new(1)),
+            pending_new_windows: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             extensions: Vec::new(),
             extension_host: None,
             blocking: Rc::new(Cell::new(true)),
@@ -385,6 +389,7 @@ impl Browser {
             suspended: false,
             suspending: false,
             keep_awake: false,
+            opener: None,
         };
 
         let mut builder = WindowBuilder::new()
@@ -463,18 +468,13 @@ impl Browser {
     fn create_tab_view(&mut self, win_idx: usize, tab_id: u64) -> Result<WebView> {
         let title_proxy = self.proxy.clone();
         let load_proxy = self.proxy.clone();
-        let open_proxy = self.proxy.clone();
         let window = &self.windows[win_idx].window;
         let view = WebViewBuilder::with_web_context(&mut self.context)
             .with_additional_browser_args(self.browser_args)
             .with_browser_extensions_enabled(true)
             .with_visible(false)
             .with_devtools(cfg!(debug_assertions))
-            .with_navigation_handler(|url| policy::web_url(&url).is_some())
-            .with_new_window_req_handler(move |url| {
-                if let Some(url) = policy::web_url(&url) { let _ = open_proxy.send_event(UserEvent::Open(url)); }
-                false
-            })
+            .with_navigation_handler(|url| url == "about:blank" || policy::web_url(&url).is_some())
             .with_document_title_changed_handler(move |title| {
                 let _ = title_proxy.send_event(UserEvent::Title(tab_id, title));
             })
@@ -484,7 +484,7 @@ impl Browser {
             .build_as_child(window)?;
         self.extension_host = None;
         native::attach(&view, tab_id, self.proxy.clone(), self.blocking.clone(), self.blocked.clone(),
-            self.downloads.clone(), self.next_download.clone())?;
+            self.downloads.clone(), self.next_download.clone(), self.pending_new_windows.clone())?;
         Ok(view)
     }
 
@@ -618,7 +618,7 @@ impl Browser {
             id, view: None, title: "Nowa karta".into(), url: policy::HOME.into(),
             favicon: String::new(),
             back: false, forward: false, loading: false, hidden_since: None, suspended: false,
-            suspending: false, keep_awake: false,
+            suspending: false, keep_awake: false, opener: None,
         });
         self.windows[win_idx].activate(id)?;
         if url != policy::HOME {
@@ -679,6 +679,7 @@ impl Browser {
         }
         if win_idx >= self.windows.len() { return Ok(()); }
         let Some(i) = self.windows[win_idx].tabs.iter().position(|t| t.id == id) else { return Ok(()) };
+        let opener = self.windows[win_idx].tabs[i].opener;
         self.windows[win_idx].tabs.remove(i);
         self.windows[win_idx].clear_cache();
         if self.windows[win_idx].tabs.is_empty() {
@@ -688,7 +689,9 @@ impl Browser {
                 self.new_tab(win_idx, policy::HOME)?;
             }
         } else if self.windows[win_idx].active == id {
-            let next_id = self.windows[win_idx].tabs[i.min(self.windows[win_idx].tabs.len() - 1)].id;
+            let next_id = opener
+                .filter(|oid| self.windows[win_idx].tabs.iter().any(|t| t.id == *oid))
+                .unwrap_or_else(|| self.windows[win_idx].tabs[i.min(self.windows[win_idx].tabs.len() - 1)].id);
             self.windows[win_idx].activate(next_id)?;
         }
         Ok(())
@@ -1014,10 +1017,76 @@ impl Browser {
     fn event(&mut self, event: UserEvent, target: &EventLoopWindowTarget<UserEvent>) -> Result<()> {
         match event {
             UserEvent::Command(win_id, cmd) => self.command(win_id, cmd, target)?,
-            UserEvent::Open(url) => {
-                if !self.windows.is_empty() {
-                    let idx = self.windows.len() - 1;
-                    self.new_tab(idx, &url)?;
+            UserEvent::NewWindowPending => {
+                let pending_items: Vec<_> = self.pending_new_windows.borrow_mut().drain(..).collect();
+                for pending in pending_items {
+                    if self.windows.is_empty() {
+                        unsafe {
+                            let _ = pending.args.SetHandled(true);
+                            let _ = pending.deferral.Complete();
+                        }
+                        continue;
+                    }
+                    let win_idx = self
+                        .windows
+                        .iter()
+                        .position(|w| w.tabs.iter().any(|t| t.id == pending.source_tab))
+                        .unwrap_or(self.windows.len() - 1);
+                    let id = self.next_tab;
+                    self.next_tab += 1;
+                    let result = self.create_tab_view(win_idx, id);
+                    match result {
+                        Ok(view) => {
+                            let insert_at = self.windows[win_idx]
+                                .tabs
+                                .iter()
+                                .position(|t| t.id == pending.source_tab)
+                                .map(|p| p + 1)
+                                .unwrap_or(self.windows[win_idx].tabs.len());
+                            let wire_result = (|| -> windows::core::Result<()> {
+                                let target_core = native::core(&view)?;
+                                unsafe {
+                                    pending.args.SetNewWindow(&target_core)?;
+                                    pending.args.SetHandled(true)?;
+                                }
+                                Ok(())
+                            })();
+                            if wire_result.is_ok() {
+                                self.windows[win_idx].tabs.insert(
+                                    insert_at,
+                                    Tab {
+                                        id,
+                                        view: Some(view),
+                                        title: "Ładowanie…".into(),
+                                        url: pending.url,
+                                        favicon: String::new(),
+                                        back: false,
+                                        forward: false,
+                                        loading: true,
+                                        hidden_since: None,
+                                        suspended: false,
+                                        suspending: false,
+                                        keep_awake: false,
+                                        opener: Some(pending.source_tab),
+                                    },
+                                );
+                                self.windows[win_idx].activate(id)?;
+                                self.windows[win_idx].clear_cache();
+                            } else {
+                                unsafe { let _ = pending.args.SetHandled(true); }
+                            }
+                        }
+                        Err(_) => {
+                            unsafe { let _ = pending.args.SetHandled(true); }
+                        }
+                    }
+                    // Always complete deferral so WebView2 never leaks or hangs the opener.
+                    unsafe { let _ = pending.deferral.Complete(); }
+                }
+            }
+            UserEvent::CloseTab(tab_id) => {
+                if let Some(win_idx) = self.windows.iter().position(|w| w.tabs.iter().any(|t| t.id == tab_id)) {
+                    let _ = self.close_tab(win_idx, tab_id);
                 }
             }
             UserEvent::DownloadStarted => {
@@ -1142,6 +1211,12 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        for pending in self.pending_new_windows.borrow_mut().drain(..) {
+            unsafe {
+                let _ = pending.args.SetHandled(true);
+                let _ = pending.deferral.Complete();
+            }
+        }
         for download in self.downloads.borrow_mut().iter_mut() { let _ = download.action("cancel"); }
         self.downloads.borrow_mut().clear();
     }

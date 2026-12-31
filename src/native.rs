@@ -1,5 +1,5 @@
 //! WebView2 COM stays on the UI STA thread. No raw pointers cross threads.
-use std::{cell::{Cell, RefCell}, rc::Rc, time::Instant};
+use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc, time::Instant};
 use serde::Serialize;
 use tao::event_loop::EventLoopProxy;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -8,6 +8,15 @@ use wry::{WebView, WebViewExtWindows};
 use crate::{browser::{Command, UserEvent}, policy};
 
 pub type Downloads = Rc<RefCell<Vec<Download>>>;
+
+pub struct PendingNewWindow {
+    pub url: String,
+    pub args: ICoreWebView2NewWindowRequestedEventArgs,
+    pub deferral: ICoreWebView2Deferral,
+    pub source_tab: u64,
+}
+
+pub type PendingNewWindows = Rc<RefCell<VecDeque<PendingNewWindow>>>;
 
 #[derive(Serialize)]
 pub struct Download {
@@ -348,6 +357,7 @@ pub fn attach(
     blocked_count: Rc<Cell<u64>>,
     downloads: Downloads,
     next_download: Rc<Cell<u64>>,
+    pending_new_windows: PendingNewWindows,
 ) -> windows::core::Result<()> {
     let core = core(view)?;
     shortcuts(view, proxy.clone())?;
@@ -426,6 +436,7 @@ pub fn attach(
             core15.add_FaviconChanged(&favicon, &mut token)?;
         }
 
+        let dl_proxy = proxy.clone();
         let download = DownloadStartingEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             let mut list = downloads.borrow_mut();
@@ -449,10 +460,42 @@ pub fn attach(
                 speed: 0, state: "running".into(), resumable: false, reason: 0, operation: Some(operation),
                 last_measure: Some((Instant::now(), 0)) });
             args.SetHandled(true)?;
-            let _ = proxy.send_event(UserEvent::DownloadStarted);
+            let _ = dl_proxy.send_event(UserEvent::DownloadStarted);
             Ok(())
         }));
         core.cast::<ICoreWebView2_4>()?.add_DownloadStarting(&download, &mut token)?;
+
+        // Preserve window.opener, POST bodies and window.close() for OAuth popups (e.g. Google Sign-In on Claude).
+        let nw_proxy = proxy.clone();
+        let new_window = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut uri_pwstr = PWSTR::null();
+            args.Uri(&mut uri_pwstr)?;
+            let uri = take_pwstr(uri_pwstr);
+            let allowed = uri.is_empty() || uri == "about:blank" || policy::web_url(&uri).is_some();
+            if !allowed {
+                args.SetHandled(true)?;
+                return Ok(());
+            }
+            let deferral = args.GetDeferral()?;
+            let url = if uri.is_empty() { "about:blank".into() } else { uri };
+            pending_new_windows.borrow_mut().push_back(PendingNewWindow {
+                url,
+                args,
+                deferral,
+                source_tab: tab,
+            });
+            let _ = nw_proxy.send_event(UserEvent::NewWindowPending);
+            Ok(())
+        }));
+        core.add_NewWindowRequested(&new_window, &mut token)?;
+
+        let close_proxy = proxy.clone();
+        let close_req = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+            let _ = close_proxy.send_event(UserEvent::CloseTab(tab));
+            Ok(())
+        }));
+        core.add_WindowCloseRequested(&close_req, &mut token)?;
     }
     Ok(())
 }
