@@ -76,6 +76,42 @@ pub fn web_url(input: &str) -> Option<String> {
         .then(|| url.to_string())
 }
 
+/// Validates external desktop app protocol URLs (e.g. `claude://`, `discord://`, `roblox-player://`, `steam://`).
+/// Web, local, script, browser-internal, and dangerous OS schemes are strictly rejected.
+pub fn external_app_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let (raw_scheme, rest) = trimmed.split_once(':')?;
+    if raw_scheme.is_empty() || raw_scheme.len() > 32 || rest.is_empty() {
+        return None;
+    }
+    let bytes = raw_scheme.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let scheme = raw_scheme.to_ascii_lowercase();
+    let blocked = matches!(
+        scheme.as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp" | "gopher"
+            | "file" | "filesystem" | "data" | "blob"
+            | "javascript" | "vbscript" | "about"
+            | "chrome" | "chrome-extension" | "edge" | "extension" | "fastium"
+            | "view-source" | "mhtml" | "jar" | "res" | "shell"
+            | "ms-msdt" | "search-ms" | "ms-cxh" | "ms-cxh-full"
+            | "ms-help" | "ms-settings" | "cmd" | "powershell" | "pwsh"
+            | "wscript" | "cscript" | "explorer"
+            | "rlogin" | "telnet" | "ssh" | "sftp" | "smb" | "ldap" | "ldaps"
+    );
+    if blocked {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 pub fn resolve(input: &str) -> Result<String, &'static str> {
     let input = input.trim();
     if input.is_empty() || input == HOME { return Ok(HOME.into()); }
@@ -202,6 +238,37 @@ mod tests {
         assert!(!blocked("about:blank"));
         assert!(!blocked("fastium://newtab"));
         assert!(!blocked("http://[::1]:8080/doubleclick.net"));
+    }
+    #[test]
+    fn allows_safe_external_app_protocols_only() {
+        assert_eq!(
+            external_app_url("claude://claude.ai/magic-link#token=123").as_deref(),
+            Some("claude://claude.ai/magic-link#token=123")
+        );
+        assert!(external_app_url("discord://discord.com/channels/@me").is_some());
+        assert!(external_app_url("roblox-player://1+launchmode:play").is_some());
+        assert!(external_app_url("steam://run/570").is_some());
+        assert!(external_app_url("spotify://track/abc").is_some());
+        assert!(external_app_url("mailto:test@example.org").is_some());
+
+        for denied in [
+            "http://example.org/",
+            "https://example.org/",
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>",
+            "file:///C:/Windows/System32/cmd.exe",
+            "chrome://settings",
+            "edge://extensions",
+            "fastium://newtab",
+            "ms-msdt:/id",
+            "search-ms:query=test",
+            "shell:startup",
+            "cmd://foo",
+            "claude://foo\r\nbar",
+        ] {
+            assert!(external_app_url(denied).is_none(), "should block {denied}");
+        }
     }
 }
 

@@ -57,6 +57,7 @@ pub enum UserEvent {
     ExtensionActionDone(String, bool),
     InstallCrx { uri: String, ext_id: String },
     ExtensionReadyToInstall(PathBuf),
+    ExternalProtocol(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +393,7 @@ struct Browser {
     session_path: PathBuf,
     last_saved_session: String,
     closed_tabs: Vec<SavedTab>,
+    last_protocol_prompt: Option<(String, Instant)>,
 }
 
 impl Browser {
@@ -433,6 +435,7 @@ impl Browser {
             session_path,
             last_saved_session: String::new(),
             closed_tabs: Vec::new(),
+            last_protocol_prompt: None,
         };
 
         let mut initial_tabs = Vec::new();
@@ -567,13 +570,22 @@ impl Browser {
     fn create_tab_view(&mut self, win_idx: usize, tab_id: u64) -> Result<WebView> {
         let title_proxy = self.proxy.clone();
         let load_proxy = self.proxy.clone();
+        let ext_proxy = self.proxy.clone();
         let window = &self.windows[win_idx].window;
         let view = WebViewBuilder::with_web_context(&mut self.context)
             .with_additional_browser_args(self.browser_args)
             .with_browser_extensions_enabled(true)
             .with_visible(false)
             .with_devtools(cfg!(debug_assertions))
-            .with_navigation_handler(|url| url == "about:blank" || policy::web_url(&url).is_some())
+            .with_navigation_handler(move |url| {
+                if url == "about:blank" || policy::web_url(&url).is_some() {
+                    return true;
+                }
+                if let Some(ext_url) = policy::external_app_url(&url) {
+                    let _ = ext_proxy.send_event(UserEvent::ExternalProtocol(ext_url));
+                }
+                false
+            })
             .with_document_title_changed_handler(move |title| {
                 let _ = title_proxy.send_event(UserEvent::Title(tab_id, title));
             })
@@ -1529,6 +1541,28 @@ impl Browser {
                         if let Err(err) = native::add_extension(view, &folder, self.proxy.clone()) {
                             self.notice = err;
                         }
+                    }
+                }
+            }
+            UserEvent::ExternalProtocol(url) => {
+                if self.windows.is_empty() {
+                    return Ok(());
+                }
+                let now = Instant::now();
+                if let Some((ref prev_url, prev_time)) = self.last_protocol_prompt {
+                    if prev_url == &url && now.duration_since(prev_time) < Duration::from_secs(1) {
+                        return Ok(());
+                    }
+                }
+                self.last_protocol_prompt = Some((url.clone(), now));
+                let win_idx = self.windows.len() - 1;
+                match native::open_external_protocol(&self.windows[win_idx].window, &url) {
+                    Ok(Some(scheme)) => {
+                        self.notice = format!("Otwarto aplikację zewnętrzną ({scheme}:).");
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.notice = err;
                     }
                 }
             }

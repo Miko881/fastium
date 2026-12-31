@@ -236,6 +236,41 @@ pub fn open_downloads_folder() {
         .spawn();
 }
 
+/// Prompts the user with a native confirmation dialog and opens an external desktop app protocol URL via Windows Shell.
+pub fn open_external_protocol(window: &tao::window::Window, url: &str) -> std::result::Result<Option<String>, String> {
+    use tao::platform::windows::WindowExtWindows;
+    use windows::{
+        core::HSTRING,
+        Win32::{
+            Foundation::HWND,
+            UI::{
+                Shell::ShellExecuteW,
+                WindowsAndMessaging::{MessageBoxW, IDYES, MB_DEFBUTTON1, MB_ICONQUESTION, MB_YESNO, SW_SHOWNORMAL},
+            },
+        },
+    };
+    let Some(safe_url) = policy::external_app_url(url) else {
+        return Err("Zablokowano niebezpieczny protokół zewnętrzny.".into());
+    };
+    let scheme = safe_url.split(':').next().unwrap_or("app").to_string();
+    let owner = HWND(window.hwnd() as _);
+    let body = HSTRING::from(format!(
+        "Strona chce otworzyć zewnętrzną aplikację (protokół „{scheme}:”).\n\nCzy chcesz ją uruchomić?"
+    ));
+    // SAFETY: owner is a valid UI-thread HWND and strings live across the synchronous dialog and ShellExecuteW call.
+    unsafe {
+        if MessageBoxW(owner, &body, w!("Fastium"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1) != IDYES {
+            return Ok(None);
+        }
+        let target = HSTRING::from(safe_url.as_str());
+        let res = ShellExecuteW(owner, w!("open"), &target, None, None, SW_SHOWNORMAL);
+        if (res.0 as isize) <= 32 {
+            return Err(format!("Nie znaleziono aplikacji dla protokołu „{scheme}:” lub nie udało się jej uruchomić."));
+        }
+    }
+    Ok(Some(scheme))
+}
+
 pub struct TabMenuOptions {
     pub has_others: bool,
     pub has_right: bool,
@@ -579,6 +614,9 @@ pub fn attach(
             let uri = take_pwstr(uri_pwstr);
             let allowed = uri.is_empty() || uri == "about:blank" || policy::web_url(&uri).is_some();
             if !allowed {
+                if let Some(ext_url) = policy::external_app_url(&uri) {
+                    let _ = nw_proxy.send_event(UserEvent::ExternalProtocol(ext_url));
+                }
                 args.SetHandled(true)?;
                 return Ok(());
             }
