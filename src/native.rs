@@ -491,9 +491,14 @@ pub fn attach(
         let script_done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = core.AddScriptToExecuteOnDocumentCreated(cws_script, &script_done);
         let environment = core.cast::<ICoreWebView2_2>()?.Environment()?;
-        // Require a recent Evergreen Runtime to cover document AND worker requests.
-        core.cast::<ICoreWebView2_22>()?.AddWebResourceRequestedFilterWithRequestSourceKinds(
-            w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        // Filter only HTTP/HTTPS requests so data:, blob:, chrome-extension: and about: never cross COM IPC.
+        let core22 = core.cast::<ICoreWebView2_22>()?;
+        core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+            w!("http://*/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+        )?;
+        core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+            w!("https://*/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
             COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
         )?;
         let block = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {

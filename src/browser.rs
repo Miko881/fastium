@@ -114,6 +114,8 @@ struct Tab {
     forward: bool,
     loading: bool,
     hidden_since: Option<Instant>,
+    next_audio_check: Option<Instant>,
+    last_bounds: Option<(i32, i32, i32, i32)>,
     suspended: bool,
     suspending: bool,
     keep_awake: bool,
@@ -174,33 +176,49 @@ struct WindowState {
     ready: bool,
     last_snapshot: String,
     last_summary: Option<RenderSummary>,
+    last_render: Instant,
+    pending_render: bool,
 }
 
 impl WindowState {
     fn clear_cache(&mut self) {
         self.last_snapshot.clear();
         self.last_summary = None;
+        self.pending_render = true;
+    }
+
+    fn content_bounds_key(&self) -> (i32, i32, i32, i32) {
+        let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
+        let bottom = FOOTER + if self.downloads_open || self.extensions_open { DOWNLOAD_PANEL } else { 0.0 };
+        let w = size.width.max(1.0).round() as i32;
+        let h = (size.height - TOOLBAR - bottom).max(1.0).round() as i32;
+        (0, TOOLBAR.round() as i32, w, h)
     }
 
     fn content_bounds(&self) -> Rect {
-        let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
-        let bottom = FOOTER + if self.downloads_open || self.extensions_open { DOWNLOAD_PANEL } else { 0.0 };
+        let (_, y, w, h) = self.content_bounds_key();
         Rect {
-            position: LogicalPosition::new(0.0, TOOLBAR).into(),
-            size: LogicalSize::new(size.width.max(1.0), (size.height - TOOLBAR - bottom).max(1.0)).into(),
+            position: LogicalPosition::new(0.0, y as f64).into(),
+            size: LogicalSize::new(w as f64, h as f64).into(),
         }
     }
 
-    fn resize(&self) -> Result<()> {
+    fn resize(&mut self) -> Result<()> {
         let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
         self.chrome.set_bounds(Rect {
             position: LogicalPosition::new(0.0, 0.0).into(),
             size: LogicalSize::new(size.width.max(1.0), size.height.max(1.0)).into(),
         })?;
+        // Only resize the active tab's WebView; hidden tabs sync bounds lazily when activated.
+        let bounds_key = self.content_bounds_key();
         let bounds = self.content_bounds();
-        for tab in &self.tabs {
+        let active = self.active;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active) {
             if let Some(view) = &tab.view {
-                view.set_bounds(bounds)?;
+                if tab.last_bounds != Some(bounds_key) {
+                    view.set_bounds(bounds)?;
+                    tab.last_bounds = Some(bounds_key);
+                }
             }
         }
         Ok(())
@@ -208,19 +226,26 @@ impl WindowState {
 
     fn activate(&mut self, id: u64) -> Result<()> {
         if !self.tabs.iter().any(|t| t.id == id) { return Ok(()); }
+        let bounds_key = self.content_bounds_key();
         let bounds = self.content_bounds();
         for tab in &mut self.tabs {
             if tab.id == id {
                 if let Some(view) = &tab.view {
-                    native::resume(view)?;
+                    if tab.suspended || tab.suspending {
+                        native::resume(view)?;
+                    }
                     view.set_memory_usage_level(MemoryUsageLevel::Normal)?;
-                    view.set_bounds(bounds)?;
+                    if tab.last_bounds != Some(bounds_key) {
+                        view.set_bounds(bounds)?;
+                        tab.last_bounds = Some(bounds_key);
+                    }
                     view.set_visible(true)?;
                     view.focus()?;
                 } else {
                     self.chrome.focus()?;
                 }
                 tab.hidden_since = None;
+                tab.next_audio_check = None;
                 tab.suspended = false;
             } else if tab.hidden_since.is_none() {
                 if let Some(view) = &tab.view {
@@ -240,7 +265,8 @@ impl WindowState {
         Ok(())
     }
 
-    fn is_state_dirty(
+    /// Returns: None = clean, Some(true) = immediate structural render, Some(false) = coalesceable update.
+    fn dirty_kind(
         &self,
         prev: &RenderSummary,
         notice: &str,
@@ -249,52 +275,60 @@ impl WindowState {
         extensions: &[native::ExtensionInfo],
         blocking: bool,
         blocked: u64,
-    ) -> bool {
+    ) -> Option<bool> {
         if self.active != prev.active
             || self.downloads_open != prev.downloads_open
             || self.extensions_open != prev.extensions_open
             || blocking != prev.blocking
-            || blocked != prev.blocked
             || notice != prev.notice
             || update.as_ref().map(|u| u.version.as_str()) != prev.update_version.as_deref()
             || self.tabs.len() != prev.tabs.len()
             || downloads.len() != prev.downloads.len()
             || extensions != prev.extensions.as_slice()
         {
-            return true;
+            return Some(true);
         }
 
         for (t, pt) in self.tabs.iter().zip(prev.tabs.iter()) {
             if t.id != pt.id
-                || t.title != pt.title
-                || t.url != pt.url
                 || t.is_home() != pt.home
                 || t.back != pt.back
                 || t.forward != pt.forward
-                || t.loading != pt.loading
                 || t.suspended != pt.suspended
                 || t.keep_awake != pt.keep_awake
-                || t.favicon != pt.favicon
+                || t.url != pt.url
             {
-                return true;
+                return Some(true);
+            }
+        }
+
+        if blocked != prev.blocked {
+            return Some(false);
+        }
+
+        for (t, pt) in self.tabs.iter().zip(prev.tabs.iter()) {
+            if t.title != pt.title || t.loading != pt.loading || t.favicon != pt.favicon {
+                return Some(false);
             }
         }
 
         for (d, pd) in downloads.iter().zip(prev.downloads.iter()) {
+            if d.state != pd.state {
+                return Some(true);
+            }
             if d.id != pd.id
                 || d.received != pd.received
                 || d.total != pd.total
                 || d.speed != pd.speed
                 || d.resumable != pd.resumable
                 || d.reason != pd.reason
-                || d.state != pd.state
                 || d.path != pd.path
             {
-                return true;
+                return Some(false);
             }
         }
 
-        false
+        None
     }
 
     fn render(
@@ -305,12 +339,21 @@ impl WindowState {
         extensions: &[native::ExtensionInfo],
         blocking: bool,
         blocked: u64,
+        force: bool,
     ) -> Result<()> {
         if !self.ready { return Ok(()); }
         let dls = downloads.borrow();
         if let Some(prev) = &self.last_summary {
-            if !self.is_state_dirty(prev, notice, update, &dls, extensions, blocking, blocked) {
-                return Ok(());
+            match self.dirty_kind(prev, notice, update, &dls, extensions, blocking, blocked) {
+                None => {
+                    self.pending_render = false;
+                    return Ok(());
+                }
+                Some(false) if !force && self.last_render.elapsed() < Duration::from_millis(120) => {
+                    self.pending_render = true;
+                    return Ok(());
+                }
+                _ => {}
             }
         }
 
@@ -337,6 +380,8 @@ impl WindowState {
             self.chrome.evaluate_script(&format!("window.render({snapshot})"))?;
             self.last_snapshot = snapshot;
         }
+        self.last_render = Instant::now();
+        self.pending_render = false;
         self.last_summary = Some(RenderSummary {
             tabs: self.tabs.iter().map(|t| TabSummary {
                 id: t.id,
@@ -392,6 +437,7 @@ struct Browser {
     browser_args: &'static str,
     session_path: PathBuf,
     last_saved_session: String,
+    session_dirty: bool,
     closed_tabs: Vec<SavedTab>,
     last_protocol_prompt: Option<(String, Instant)>,
 }
@@ -434,6 +480,7 @@ impl Browser {
             browser_args,
             session_path,
             last_saved_session: String::new(),
+            session_dirty: false,
             closed_tabs: Vec::new(),
             last_protocol_prompt: None,
         };
@@ -459,6 +506,8 @@ impl Browser {
                     forward: false,
                     loading: false,
                     hidden_since: None,
+                    next_audio_check: None,
+                    last_bounds: None,
                     suspended: false,
                     suspending: false,
                     keep_awake: false,
@@ -480,6 +529,8 @@ impl Browser {
                 forward: false,
                 loading: false,
                 hidden_since: None,
+                next_audio_check: None,
+                last_bounds: None,
                 suspended: false,
                 suspending: false,
                 keep_awake: false,
@@ -539,6 +590,8 @@ impl Browser {
             ready: false,
             last_snapshot: String::new(),
             last_summary: None,
+            last_render: Instant::now() - Duration::from_secs(1),
+            pending_render: true,
         };
         win_state.activate(initial_active)?;
         let size = win_state.window.inner_size();
@@ -707,6 +760,8 @@ impl Browser {
             ready: false,
             last_snapshot: String::new(),
             last_summary: None,
+            last_render: Instant::now() - Duration::from_secs(1),
+            pending_render: true,
         };
         win_state.activate(tab_id)?;
         win_state.window.set_visible(true);
@@ -758,9 +813,13 @@ impl Browser {
         Some(SavedSession { tabs, active })
     }
 
-    fn save_session(&mut self) {
+    fn save_session(&mut self, force: bool) {
+        if !force && !self.session_dirty {
+            return;
+        }
         let Some(session) = self.build_session_snapshot() else { return };
         let Ok(json) = serde_json::to_string(&session) else { return };
+        self.session_dirty = false;
         if json == self.last_saved_session {
             return;
         }
@@ -789,6 +848,7 @@ impl Browser {
                 self.notice = err.to_string();
             }
         }
+        self.session_dirty = true;
         Ok(())
     }
 
@@ -809,6 +869,8 @@ impl Browser {
                 forward: false,
                 loading: false,
                 hidden_since: None,
+                next_audio_check: None,
+                last_bounds: None,
                 suspended: false,
                 suspending: false,
                 keep_awake: false,
@@ -820,6 +882,7 @@ impl Browser {
             self.navigate(win_idx, url)?;
         }
         self.windows[win_idx].clear_cache();
+        self.session_dirty = true;
         Ok(id)
     }
 
@@ -860,15 +923,23 @@ impl Browser {
         self.windows[win_idx].tabs[i].url = url.clone();
         self.windows[win_idx].tabs[i].loading = true;
         self.windows[win_idx].tabs[i].title = "Ładowanie…".into();
+        let bounds_key = self.windows[win_idx].content_bounds_key();
         let bounds = self.windows[win_idx].content_bounds();
-        if let Some(view) = &self.windows[win_idx].tabs[i].view {
-            view.set_bounds(bounds)?;
-            native::resume(view)?;
+        let tab = &mut self.windows[win_idx].tabs[i];
+        if let Some(view) = &tab.view {
+            if tab.last_bounds != Some(bounds_key) {
+                view.set_bounds(bounds)?;
+                tab.last_bounds = Some(bounds_key);
+            }
+            if tab.suspended || tab.suspending {
+                native::resume(view)?;
+            }
             view.set_visible(true)?;
             view.load_url(&url)?;
             view.focus()?;
         }
         self.notice.clear();
+        self.session_dirty = true;
         Ok(())
     }
 
@@ -900,6 +971,7 @@ impl Browser {
         let removed = self.windows[win_idx].tabs.remove(i);
         let opener = removed.opener;
         self.record_closed_tab(&removed);
+        self.session_dirty = true;
         self.windows[win_idx].clear_cache();
         if self.windows[win_idx].tabs.is_empty() {
             if self.windows.len() > 1 {
@@ -940,6 +1012,9 @@ impl Browser {
             self.activate_tab(win_idx, keep_id)?;
         }
         self.windows[win_idx].clear_cache();
+        if closed > 0 {
+            self.session_dirty = true;
+        }
         if skipped > 0 {
             self.notice = format!("Zamknięto karty: {closed} (pominięto z pobieraniem: {skipped}).");
         } else if closed > 0 {
@@ -949,7 +1024,7 @@ impl Browser {
     }
 
     fn close_window(&mut self, window_id: tao::window::WindowId) {
-        self.save_session();
+        self.save_session(true);
         if let Some(pos) = self.windows.iter().position(|w| w.id == window_id) {
             self.windows.remove(pos);
         }
@@ -1264,7 +1339,7 @@ impl Browser {
                 self.windows[win_idx].window.set_maximized(!is_max);
             }
             "window_close" => {
-                self.save_session();
+                self.save_session(true);
                 if self.windows.len() > 1 {
                     self.windows.remove(win_idx);
                 } else {
@@ -1302,7 +1377,8 @@ impl Browser {
                 }
 
                 if let Some(dest_idx) = dropped_on_other {
-                    let tab = self.windows[source_win_idx].tabs.remove(tab_pos);
+                    let mut tab = self.windows[source_win_idx].tabs.remove(tab_pos);
+                    tab.last_bounds = None;
                     let should_close_source = self.windows[source_win_idx].tabs.is_empty();
 
                     let actual_dest_idx = if should_close_source && dest_idx > source_win_idx {
@@ -1351,7 +1427,8 @@ impl Browser {
                 }
 
                 // 3. W oknie jest więcej kart: odrywamy kartę do nowego okna, maksymalizujemy je i przepinamy widok na żywo
-                let tab = self.windows[source_win_idx].tabs.remove(tab_pos);
+                let mut tab = self.windows[source_win_idx].tabs.remove(tab_pos);
+                tab.last_bounds = None;
                 if self.windows[source_win_idx].active == cmd.id {
                     let next_id = self.windows[source_win_idx].tabs[tab_pos.min(self.windows[source_win_idx].tabs.len() - 1)].id;
                     self.windows[source_win_idx].activate(next_id)?;
@@ -1369,6 +1446,7 @@ impl Browser {
                 let win = &mut self.windows[win_idx];
                 if ids.len() == win.tabs.len() {
                     win.tabs.sort_by_key(|t| ids.iter().position(|&id| id == t.id).unwrap_or(usize::MAX));
+                    self.session_dirty = true;
                 }
             }
             _ => {}
@@ -1427,6 +1505,8 @@ impl Browser {
                                         forward: false,
                                         loading: true,
                                         hidden_since: None,
+                                        next_audio_check: None,
+                                        last_bounds: None,
                                         suspended: false,
                                         suspending: false,
                                         keep_awake: false,
@@ -1435,6 +1515,7 @@ impl Browser {
                                 );
                                 self.windows[win_idx].activate(id)?;
                                 self.windows[win_idx].clear_cache();
+                                self.session_dirty = true;
                             } else {
                                 unsafe { let _ = pending.args.SetHandled(true); }
                             }
@@ -1462,7 +1543,11 @@ impl Browser {
             UserEvent::Title(id, title) => {
                 for win in &mut self.windows {
                     if let Some(t) = win.tabs.iter_mut().find(|t| t.id == id && t.view.is_some()) {
-                        t.title = title.chars().take(256).collect();
+                        let next: String = title.chars().take(256).collect();
+                        if t.title != next {
+                            t.title = next;
+                            self.session_dirty = true;
+                        }
                         break;
                     }
                 }
@@ -1470,7 +1555,10 @@ impl Browser {
             UserEvent::Source(id, url) => {
                 for win in &mut self.windows {
                     if let Some(t) = win.tabs.iter_mut().find(|t| t.id == id && t.view.is_some()) {
-                        if policy::web_url(&url).is_some() { t.url = url; }
+                        if policy::web_url(&url).is_some() && t.url != url {
+                            t.url = url;
+                            self.session_dirty = true;
+                        }
                         break;
                     }
                 }
@@ -1579,35 +1667,60 @@ impl Browser {
                 win.clear_cache();
             }
         }
-        let mut has_operations = false;
-        {
+        let active_download_tabs: std::collections::HashSet<u64> = {
             let mut downloads = self.downloads.borrow_mut();
+            let mut active = std::collections::HashSet::new();
             for d in downloads.iter_mut() {
                 if let Err(error) = d.refresh() { self.notice = format!("Odczyt pobierania: {error}"); }
-                has_operations |= d.operation.is_some();
+                if d.operation.is_some() {
+                    active.insert(d.tab);
+                }
             }
-        }
-        self.next_tick = Instant::now() + if has_operations { Duration::from_millis(500) } else { Duration::from_secs(2) };
+            active
+        };
+        let has_operations = !active_download_tabs.is_empty();
+        let any_pending_render = self.windows.iter().any(|w| w.pending_render);
+        self.next_tick = Instant::now() + if any_pending_render {
+            Duration::from_millis(120)
+        } else if has_operations {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
+        let now = Instant::now();
         for win in &mut self.windows {
             for tab in &mut win.tabs {
                 if tab.id == win.active || tab.keep_awake || tab.suspended || tab.suspending { continue; }
                 if !tab.hidden_since.is_some_and(|t| t.elapsed() >= SLEEP_AFTER) { continue; }
-                if self.downloads.borrow().iter().any(|d| d.tab == tab.id && d.operation.is_some()) { continue; }
+                if active_download_tabs.contains(&tab.id) { continue; }
+                if tab.next_audio_check.is_some_and(|t| now < t) { continue; }
                 if let Some(view) = &tab.view {
                     if !native::playing_audio(view) {
                         native::suspend(view, tab.id, self.proxy.clone())?;
                         tab.suspending = true;
+                        tab.next_audio_check = None;
+                    } else {
+                        // Throttle audio checks on playing tabs to avoid COM IPC spam every 2s.
+                        tab.next_audio_check = Some(now + Duration::from_secs(15));
                     }
                 }
             }
         }
-        self.save_session();
+        self.save_session(false);
         Ok(())
     }
 
-    fn render(&mut self) -> Result<()> {
+    fn render(&mut self, force: bool) -> Result<()> {
+        let mut any_pending = false;
         for win in &mut self.windows {
-            win.render(&self.notice, &self.update, &self.downloads, &self.extensions, self.blocking.get(), self.blocked.get())?;
+            win.render(&self.notice, &self.update, &self.downloads, &self.extensions, self.blocking.get(), self.blocked.get(), force)?;
+            any_pending |= win.pending_render;
+        }
+        if any_pending {
+            let soon = Instant::now() + Duration::from_millis(120);
+            if soon < self.next_tick {
+                self.next_tick = soon;
+            }
         }
         Ok(())
     }
@@ -1615,7 +1728,7 @@ impl Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        self.save_session();
+        self.save_session(true);
         for pending in self.pending_new_windows.borrow_mut().drain(..) {
             unsafe {
                 let _ = pending.args.SetHandled(true);
@@ -1644,10 +1757,11 @@ pub fn run() -> Result<()> {
     let mut browser = Browser::new(&event_loop, initial_pos, event_loop.create_proxy())?;
 
     event_loop.run_return(|event, target, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(browser.next_tick);
+        let mut should_render = false;
+        let mut force_render = false;
         let result = match event {
             Event::UserEvent(UserEvent::Close) => {
-                browser.save_session();
+                browser.save_session(true);
                 *control_flow = ControlFlow::Exit;
                 Ok(())
             }
@@ -1655,27 +1769,45 @@ pub fn run() -> Result<()> {
                 browser.close_window(window_id);
                 if browser.windows.is_empty() {
                     *control_flow = ControlFlow::Exit;
+                } else {
+                    should_render = true;
                 }
                 Ok(())
             }
-            Event::UserEvent(event) => browser.event(event, target),
+            Event::UserEvent(event) => {
+                should_render = true;
+                browser.event(event, target)
+            }
             Event::WindowEvent { window_id, event: WindowEvent::Resized(_), .. }
             | Event::WindowEvent { window_id, event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
-                if let Some(win) = browser.windows.iter().find(|w| w.id == window_id) {
+                if let Some(win) = browser.windows.iter_mut().find(|w| w.id == window_id) {
                     win.resize()
                 } else {
                     Ok(())
                 }
             }
             Event::MainEventsCleared => {
-                if Instant::now() >= browser.next_tick { browser.tick() } else { Ok(()) }
+                if Instant::now() >= browser.next_tick {
+                    should_render = true;
+                    force_render = true;
+                    browser.tick()
+                } else {
+                    Ok(())
+                }
             }
             _ => Ok(()),
         };
-        if let Err(error) = result { browser.notice = error.to_string(); }
-        if let Err(error) = browser.render() { eprintln!("Fastium UI: {error}"); }
+        if let Err(error) = result {
+            browser.notice = error.to_string();
+            should_render = true;
+        }
+        if should_render {
+            if let Err(error) = browser.render(force_render) { eprintln!("Fastium UI: {error}"); }
+        }
         if browser.windows.is_empty() {
             *control_flow = ControlFlow::Exit;
+        } else {
+            *control_flow = ControlFlow::WaitUntil(browser.next_tick);
         }
     });
     Ok(())
