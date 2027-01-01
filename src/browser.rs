@@ -1075,13 +1075,26 @@ impl Browser {
         Ok(())
     }
 
-    fn close_window(&mut self, window_id: tao::window::WindowId) {
-        self.save_session(true);
-        if let Some(pos) = self.windows.iter().position(|w| w.id == window_id) {
-            self.windows.remove(pos);
+    fn close_window_idx(&mut self, pos: usize) {
+        if pos >= self.windows.len() {
+            return;
         }
+        self.save_session(true);
+        if self.windows[pos].fullscreen {
+            self.windows[pos].window.set_fullscreen(None);
+            self.windows[pos].fullscreen = false;
+        }
+        // Hide immediately so closing feels instant even while WebView2 controllers shut down.
+        self.windows[pos].window.set_visible(false);
+        self.windows.remove(pos);
         if self.windows.is_empty() {
             self.extension_host = None;
+        }
+    }
+
+    fn close_window(&mut self, window_id: tao::window::WindowId) {
+        if let Some(pos) = self.windows.iter().position(|w| w.id == window_id) {
+            self.close_window_idx(pos);
         }
     }
 
@@ -1391,12 +1404,7 @@ impl Browser {
                 self.windows[win_idx].window.set_maximized(!is_max);
             }
             "window_close" => {
-                self.save_session(true);
-                if self.windows.len() > 1 {
-                    self.windows.remove(win_idx);
-                } else {
-                    let _ = self.proxy.send_event(UserEvent::Close);
-                }
+                self.close_window_idx(win_idx);
             }
             "detach_tab" => {
                 let Some(source_win_idx) = self.windows.iter().position(|w| w.tabs.iter().any(|t| t.id == cmd.id)) else { return Ok(()); };
@@ -1824,6 +1832,14 @@ pub fn run() -> Result<()> {
         let result = match event {
             Event::UserEvent(UserEvent::Close) => {
                 browser.save_session(true);
+                for w in &browser.windows {
+                    if w.fullscreen {
+                        w.window.set_fullscreen(None);
+                    }
+                    w.window.set_visible(false);
+                }
+                browser.windows.clear();
+                browser.extension_host = None;
                 *control_flow = ControlFlow::Exit;
                 Ok(())
             }
@@ -1863,12 +1879,12 @@ pub fn run() -> Result<()> {
             browser.notice = error.to_string();
             should_render = true;
         }
-        if should_render {
-            if let Err(error) = browser.render(force_render) { eprintln!("Fastium UI: {error}"); }
-        }
         if browser.windows.is_empty() {
             *control_flow = ControlFlow::Exit;
-        } else {
+        } else if *control_flow != ControlFlow::Exit {
+            if should_render {
+                if let Err(error) = browser.render(force_render) { eprintln!("Fastium UI: {error}"); }
+            }
             *control_flow = ControlFlow::WaitUntil(browser.next_tick);
         }
     });
