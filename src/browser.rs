@@ -191,31 +191,86 @@ impl WindowState {
     }
 
     fn content_bounds_key(&self) -> (i32, i32, i32, i32) {
-        let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
-        let w = size.width.max(1.0).round() as i32;
         if self.fullscreen {
-            let h = size.height.max(1.0).round() as i32;
-            return (0, 0, w, h);
+            let size = self.window.inner_size();
+            let (w, h) = if size.width > 0 && size.height > 0 {
+                (size.width as i32, size.height as i32)
+            } else if let Some(m) = self.window.current_monitor().or_else(|| self.window.primary_monitor()) {
+                let ms = m.size();
+                (ms.width as i32, ms.height as i32)
+            } else {
+                (1920, 1080)
+            };
+            // Negative sentinel y=-1 marks physical pixels so fullscreen never suffers DPI rounding.
+            return (0, -1, w.max(1), h.max(1));
         }
+        let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
         let bottom = FOOTER + if self.downloads_open || self.extensions_open { DOWNLOAD_PANEL } else { 0.0 };
+        let w = size.width.max(1.0).round() as i32;
         let h = (size.height - TOOLBAR - bottom).max(1.0).round() as i32;
         (0, TOOLBAR.round() as i32, w, h)
     }
 
+    fn content_bounds(&self) -> Rect {
+        let (_, y, w, h) = self.content_bounds_key();
+        if y < 0 {
+            Rect {
+                position: tao::dpi::PhysicalPosition::new(0i32, 0i32).into(),
+                size: tao::dpi::PhysicalSize::new(w as u32, h as u32).into(),
+            }
+        } else {
+            Rect {
+                position: LogicalPosition::new(0.0, y as f64).into(),
+                size: LogicalSize::new(w as f64, h as f64).into(),
+            }
+        }
+    }
+
     fn set_fullscreen(&mut self, enable: bool) -> Result<()> {
+        use tao::platform::windows::WindowExtWindows;
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{
+                ShowWindow, SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_SHOWWINDOW,
+                SW_MAXIMIZE, SW_RESTORE,
+            },
+        };
         if enable == self.fullscreen {
             return Ok(());
         }
+        let hwnd = HWND(self.window.hwnd() as _);
         if enable {
             self.was_maximized = self.window.is_maximized();
             self.fullscreen = true;
             self.chrome.set_visible(false)?;
-            self.window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
+            let monitor = self.window.current_monitor().or_else(|| self.window.primary_monitor());
+            if self.was_maximized {
+                // Drop WS_MAXIMIZE before borderless fullscreen so Windows doesn't clamp to the work area.
+                unsafe { let _ = ShowWindow(hwnd, SW_RESTORE); }
+            }
+            self.window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(monitor.clone())));
+            if let Some(m) = monitor {
+                let pos = m.position();
+                let size = m.size();
+                // Apply synchronously (tao uses SWP_ASYNCWINDOWPOS), eliminating the bottom gap stripe.
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        pos.x,
+                        pos.y,
+                        size.width as i32,
+                        size.height as i32,
+                        SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                    );
+                }
+            }
         } else {
             self.fullscreen = false;
             self.window.set_fullscreen(None);
             if self.was_maximized {
                 self.window.set_maximized(true);
+                unsafe { let _ = ShowWindow(hwnd, SW_MAXIMIZE); }
             }
             self.chrome.set_visible(true)?;
             self.clear_cache();
@@ -226,14 +281,6 @@ impl WindowState {
         }
         self.resize()?;
         Ok(())
-    }
-
-    fn content_bounds(&self) -> Rect {
-        let (_, y, w, h) = self.content_bounds_key();
-        Rect {
-            position: LogicalPosition::new(0.0, y as f64).into(),
-            size: LogicalSize::new(w as f64, h as f64).into(),
-        }
     }
 
     fn resize(&mut self) -> Result<()> {
