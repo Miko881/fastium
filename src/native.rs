@@ -491,16 +491,27 @@ pub fn attach(
         let script_done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
         let _ = core.AddScriptToExecuteOnDocumentCreated(cws_script, &script_done);
         let environment = core.cast::<ICoreWebView2_2>()?.Environment()?;
-        // Filter only HTTP/HTTPS requests so data:, blob:, chrome-extension: and about: never cross COM IPC.
+        // Filter only HTTP/HTTPS non-media requests so data:, blob:, chrome-extension: and video/audio
+        // Range chunks (YouTube/TikTok CDN) never stall on synchronous COM IPC on the UI thread.
         let core22 = core.cast::<ICoreWebView2_22>()?;
-        core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-            w!("http://*/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-        )?;
-        core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-            w!("https://*/*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-        )?;
+        for pattern in [w!("http://*/*"), w!("https://*/*")] {
+            for ctx in [
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING,
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+            ] {
+                core22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    pattern,
+                    ctx,
+                    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )?;
+            }
+        }
         let block = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
             if !block_enabled.get() { return Ok(()); }
             if let Some(args) = args {
@@ -644,6 +655,18 @@ pub fn attach(
             Ok(())
         }));
         core.add_WindowCloseRequested(&close_req, &mut token)?;
+
+        let fs_proxy = proxy.clone();
+        let fullscreen = ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+            if let Some(sender) = sender {
+                let mut is_fs = BOOL(0);
+                if sender.ContainsFullScreenElement(&mut is_fs).is_ok() {
+                    let _ = fs_proxy.send_event(UserEvent::FullScreen(tab, is_fs.as_bool()));
+                }
+            }
+            Ok(())
+        }));
+        core.add_ContainsFullScreenElementChanged(&fullscreen, &mut token)?;
     }
     Ok(())
 }

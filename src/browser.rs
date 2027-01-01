@@ -13,8 +13,8 @@ const TOOLBAR: f64 = 100.0;
 const FOOTER: f64 = 28.0;
 const DOWNLOAD_PANEL: f64 = 220.0;
 const SLEEP_AFTER: Duration = Duration::from_secs(45);
-const BROWSER_ARGS: &str = "";
-const FORCE_GPU_ARGS: &str = "--ignore-gpu-blocklist --enable-gpu-rasterization";
+const BROWSER_ARGS: &str = "--enable-gpu-rasterization --enable-features=PlatformHEVCDecoderSupport";
+const FORCE_GPU_ARGS: &str = "--ignore-gpu-blocklist --enable-gpu-rasterization --enable-features=PlatformHEVCDecoderSupport";
 
 #[derive(Debug, Deserialize)]
 pub struct Command {
@@ -48,6 +48,7 @@ pub enum UserEvent {
     Loading(u64, bool),
     NewWindowPending,
     CloseTab(u64),
+    FullScreen(u64, bool),
     Suspended(u64, bool),
     DownloadStarted,
     Close,
@@ -173,6 +174,8 @@ struct WindowState {
     active: u64,
     downloads_open: bool,
     extensions_open: bool,
+    fullscreen: bool,
+    was_maximized: bool,
     ready: bool,
     last_snapshot: String,
     last_summary: Option<RenderSummary>,
@@ -189,10 +192,40 @@ impl WindowState {
 
     fn content_bounds_key(&self) -> (i32, i32, i32, i32) {
         let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
-        let bottom = FOOTER + if self.downloads_open || self.extensions_open { DOWNLOAD_PANEL } else { 0.0 };
         let w = size.width.max(1.0).round() as i32;
+        if self.fullscreen {
+            let h = size.height.max(1.0).round() as i32;
+            return (0, 0, w, h);
+        }
+        let bottom = FOOTER + if self.downloads_open || self.extensions_open { DOWNLOAD_PANEL } else { 0.0 };
         let h = (size.height - TOOLBAR - bottom).max(1.0).round() as i32;
         (0, TOOLBAR.round() as i32, w, h)
+    }
+
+    fn set_fullscreen(&mut self, enable: bool) -> Result<()> {
+        if enable == self.fullscreen {
+            return Ok(());
+        }
+        if enable {
+            self.was_maximized = self.window.is_maximized();
+            self.fullscreen = true;
+            self.chrome.set_visible(false)?;
+            self.window.set_fullscreen(Some(tao::window::Fullscreen::Borderless(None)));
+        } else {
+            self.fullscreen = false;
+            self.window.set_fullscreen(None);
+            if self.was_maximized {
+                self.window.set_maximized(true);
+            }
+            self.chrome.set_visible(true)?;
+            self.clear_cache();
+        }
+        let active = self.active;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active) {
+            tab.last_bounds = None;
+        }
+        self.resize()?;
+        Ok(())
     }
 
     fn content_bounds(&self) -> Rect {
@@ -587,6 +620,8 @@ impl Browser {
             active: initial_active,
             downloads_open: false,
             extensions_open: false,
+            fullscreen: false,
+            was_maximized: false,
             ready: false,
             last_snapshot: String::new(),
             last_summary: None,
@@ -757,6 +792,8 @@ impl Browser {
             active: tab_id,
             downloads_open: false,
             extensions_open: false,
+            fullscreen: false,
+            was_maximized: false,
             ready: false,
             last_snapshot: String::new(),
             last_summary: None,
@@ -836,6 +873,18 @@ impl Browser {
     fn activate_tab(&mut self, win_idx: usize, id: u64) -> Result<()> {
         if win_idx >= self.windows.len() {
             return Ok(());
+        }
+        if self.windows[win_idx].fullscreen && self.windows[win_idx].active != id {
+            let prev_id = self.windows[win_idx].active;
+            if let Some(view) = self.windows[win_idx]
+                .tabs
+                .iter()
+                .find(|t| t.id == prev_id)
+                .and_then(|t| t.view.as_ref())
+            {
+                let _ = view.evaluate_script("if(document.fullscreenElement)document.exitFullscreen().catch(()=>{});");
+            }
+            let _ = self.windows[win_idx].set_fullscreen(false);
         }
         self.windows[win_idx].activate(id)?;
         let pending = self.windows[win_idx]
@@ -968,6 +1017,9 @@ impl Browser {
         }
         if win_idx >= self.windows.len() { return Ok(()); }
         let Some(i) = self.windows[win_idx].tabs.iter().position(|t| t.id == id) else { return Ok(()) };
+        if self.windows[win_idx].fullscreen && self.windows[win_idx].active == id {
+            let _ = self.windows[win_idx].set_fullscreen(false);
+        }
         let removed = self.windows[win_idx].tabs.remove(i);
         let opener = removed.opener;
         self.record_closed_tab(&removed);
@@ -1531,6 +1583,16 @@ impl Browser {
             UserEvent::CloseTab(tab_id) => {
                 if let Some(win_idx) = self.windows.iter().position(|w| w.tabs.iter().any(|t| t.id == tab_id)) {
                     let _ = self.close_tab(win_idx, tab_id);
+                }
+            }
+            UserEvent::FullScreen(tab_id, is_fs) => {
+                if let Some(win_idx) = self.windows.iter().position(|w| w.tabs.iter().any(|t| t.id == tab_id)) {
+                    let win = &mut self.windows[win_idx];
+                    if is_fs && win.active == tab_id {
+                        let _ = win.set_fullscreen(true);
+                    } else if !is_fs && win.fullscreen && win.active == tab_id {
+                        let _ = win.set_fullscreen(false);
+                    }
                 }
             }
             UserEvent::DownloadStarted => {
